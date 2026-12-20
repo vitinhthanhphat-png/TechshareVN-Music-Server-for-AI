@@ -161,7 +161,7 @@ func TestVideoLibraryKeepsFullTitleWithDash(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, name), []byte("fake-mp4"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	vlib := NewVideoLibrary(dir, loghub.New())
+	vlib := NewVideoLibrary(dir, nil)
 	list := vlib.ListDetailed("")
 	if len(list.Items) != 1 {
 		t.Fatalf("expected 1 video item, got %d", len(list.Items))
