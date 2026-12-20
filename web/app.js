@@ -40,6 +40,12 @@
     // Settings
     settingsLoaded: false,
     customRadios: [],
+    // Devices
+    devicesLoaded: false,
+    devicesTimer: null,
+    devicesData: null,
+    editKeyTargetId: null,
+    editClientTargetIP: null,
     // Modals
     confirmResolve: null,
     renameTargetId: null,
@@ -421,6 +427,7 @@
     stopMediaPlayer();
     stopLibraryPreview();
     stopDashboardTimer();
+    stopDevicesTimer();
     disconnectLogSSE();
   }
 
@@ -573,6 +580,8 @@
       state.updatesLoaded = false;
       state.settingsLoaded = false;
       state.radioLoaded = false;
+      state.devicesLoaded = false;
+      state.devicesData = null;
       teardownSession();
       showToast('Đã đăng xuất.', 'info');
       showAuthScreen(false);
@@ -587,7 +596,7 @@
   /* -------------------------------------------------------------------------- */
 
   function switchTab(tabName) {
-    const valid = ['overview', 'youtube', 'library', 'cookies', 'updates', 'settings'];
+    const valid = ['overview', 'devices', 'youtube', 'library', 'cookies', 'updates', 'settings'];
     if (!valid.includes(tabName)) tabName = 'overview';
     state.activeTab = tabName;
 
@@ -602,6 +611,13 @@
     document.querySelectorAll('.tab-panel').forEach((panel) => {
       panel.classList.toggle('active', panel.id === `panel-${tabName}`);
     });
+
+    if (tabName === 'devices') {
+      startDevicesTimer();
+      loadDevices();
+    } else {
+      stopDevicesTimer();
+    }
 
     // Lazy-load data when tab opens
     if (tabName === 'overview') {
@@ -706,6 +722,13 @@
       $('kpi-cookies-meta').textContent = d.cookies_active
         ? 'Đang hỗ trợ xác thực YouTube'
         : 'Nên nạp để tránh bị chặn bot';
+
+      const activeDevicesCount = Number(d.active_devices) || 0;
+      const devBadge = $('nav-devices-badge');
+      if (devBadge) {
+        devBadge.textContent = String(activeDevicesCount);
+        devBadge.classList.toggle('hidden', activeDevicesCount === 0);
+      }
 
       const alloc = Number(d.mem_alloc_mb);
       const sys = Number(d.mem_sys_mb);
@@ -2114,6 +2137,383 @@
   }
 
   /* -------------------------------------------------------------------------- */
+  /* Tab: Device Management (Device Keys + IP Clients)                          */
+  /* -------------------------------------------------------------------------- */
+
+  function startDevicesTimer() {
+    stopDevicesTimer();
+    state.devicesTimer = window.setInterval(() => {
+      if (state.authenticated && state.activeTab === 'devices') {
+        loadDevices({ silent: true });
+      }
+    }, 10000);
+  }
+
+  function stopDevicesTimer() {
+    if (state.devicesTimer) {
+      window.clearInterval(state.devicesTimer);
+      state.devicesTimer = null;
+    }
+  }
+
+  function formatRelativeTime(iso) {
+    if (!iso) return 'Chưa có';
+    const ts = Date.parse(iso);
+    if (!Number.isFinite(ts)) return iso;
+    const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diff < 10) return 'Vừa xong';
+    if (diff < 60) return `${diff} giây trước`;
+    if (diff < 3600) return `${Math.floor(diff / 60)} phút trước`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)} giờ trước`;
+    return new Date(ts).toLocaleString('vi-VN');
+  }
+
+  async function loadDevices({ silent = false } = {}) {
+    try {
+      const data = await apiJson('/api/admin/devices');
+      if (!data) return;
+      state.devicesLoaded = true;
+      state.devicesData = data;
+      renderDevices(data);
+    } catch (err) {
+      if (!silent) {
+        showToast(`Không tải được danh sách thiết bị: ${err.message}`, 'error');
+      }
+    }
+  }
+
+  function renderDevices(data) {
+    const activeCount = Number(data.active_clients) || 0;
+    const blockedCount = Number(data.blocked_count) || 0;
+    $('dev-stat-active').textContent = `Đang phát: ${activeCount}`;
+    $('dev-stat-blocked').textContent = `Đã chặn: ${blockedCount}`;
+    const devBadge = $('nav-devices-badge');
+    if (devBadge) {
+      devBadge.textContent = String(activeCount);
+      devBadge.classList.toggle('hidden', activeCount === 0);
+    }
+
+    const lanBase = data.lan_base_url || window.location.origin;
+    const extBase = data.external_base_url || 'https://<your-domain>';
+    const keys = Array.isArray(data.keys) ? data.keys : [];
+    const keysEl = $('dev-keys-list');
+
+    if (keys.length === 0) {
+      keysEl.innerHTML = '<div class="muted small">Chưa có khóa thiết bị riêng nào. Tạo khóa mới để gán riêng cho từng loa Phicomm R1 hoặc robot Xiaozhi.</div>';
+    } else {
+      keysEl.innerHTML = keys.map((k) => {
+        const lanUrl = `${lanBase}/k/${k.key}`;
+        const extUrl = `${extBase}/k/${k.key}`;
+        const isPlaying = (Number(k.active_streams) || 0) > 0;
+        let statusBadge = '<span class="badge badge--success">Hoạt động</span>';
+        if (!k.enabled) statusBadge = '<span class="badge badge--danger">Đã tắt</span>';
+        else if (isPlaying) statusBadge = `<span class="badge badge--accent">Đang phát (${Number(k.active_streams)})</span>`;
+        const limitLabel = (Number(k.max_streams) || 0) > 0 ? `${Number(k.max_streams)} luồng` : 'Theo cấu hình chung';
+        const trackText = k.current_track || k.last_track || 'Chưa phát bài nào';
+        const maskedKey = k.key && k.key.length > 8 ? `${k.key.slice(0, 4)}••••${k.key.slice(-4)}` : '••••';
+        return `
+          <div class="dev-item ${k.enabled ? '' : 'dev-item--disabled'}" data-key-id="${escapeHtml(k.id)}">
+            <div class="dev-item-head">
+              <div class="dev-item-title-wrap">
+                <div class="dev-item-title-row">
+                  <span class="dev-item-title">${escapeHtml(k.name)}</span>
+                  ${statusBadge}
+                  <span class="badge badge--neutral">${escapeHtml(limitLabel)}</span>
+                </div>
+                <div class="dev-item-meta">
+                  <span>Mã: <code class="mono">${escapeHtml(maskedKey)}</code></span>
+                  <span>Lượt phát: <strong>${Number(k.play_count) || 0}</strong></span>
+                  <span>IP gần nhất: <span class="mono">${escapeHtml(k.last_ip || '--')}</span></span>
+                  <span>Hoạt động: ${escapeHtml(formatRelativeTime(k.last_seen))}</span>
+                </div>
+                <div class="dev-item-meta">
+                  <span>${isPlaying ? 'Đang nghe' : 'Gần nhất'}: <strong>${escapeHtml(trackText)}</strong></span>
+                </div>
+              </div>
+              <div class="dev-actions">
+                <button type="button" class="btn btn--secondary btn--sm" data-dev-action="copy-lan" data-url="${escapeHtml(lanUrl)}">Copy URL LAN</button>
+                <button type="button" class="btn btn--ghost btn--sm" data-dev-action="copy-ext" data-url="${escapeHtml(extUrl)}">Copy URL ngoài</button>
+                <button type="button" class="btn btn--ghost btn--sm" data-dev-action="toggle-key" data-id="${escapeHtml(k.id)}" data-enabled="${k.enabled ? '1' : '0'}">${k.enabled ? 'Tắt' : 'Bật'}</button>
+                <button type="button" class="btn btn--ghost btn--sm" data-dev-action="edit-key" data-id="${escapeHtml(k.id)}">Sửa</button>
+                <button type="button" class="btn btn--ghost btn--sm" data-dev-action="rotate-key" data-id="${escapeHtml(k.id)}" data-name="${escapeHtml(k.name)}">Đổi mã</button>
+                <button type="button" class="btn btn--danger-soft btn--sm" data-dev-action="delete-key" data-id="${escapeHtml(k.id)}" data-name="${escapeHtml(k.name)}">Xóa</button>
+              </div>
+            </div>
+            <div class="dev-url-box">
+              <span class="muted">Loa LAN:</span>
+              <code class="mono">${escapeHtml(lanUrl)}</code>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    const clients = Array.isArray(data.clients) ? data.clients : [];
+    const clientsEl = $('dev-clients-list');
+
+    if (clients.length === 0) {
+      clientsEl.innerHTML = '<div class="muted small">Chưa có thiết bị nào kết nối tới máy chủ.</div>';
+    } else {
+      clientsEl.innerHTML = clients.map((c) => {
+        const isPlaying = (Number(c.active_streams) || 0) > 0;
+        let statusBadge = '<span class="badge badge--neutral">Chờ</span>';
+        if (c.blocked) statusBadge = '<span class="badge badge--danger">Đã chặn</span>';
+        else if (isPlaying) statusBadge = `<span class="badge badge--accent">Đang phát (${Number(c.active_streams)})</span>`;
+        const displayTitle = c.name || c.device_name || c.ip;
+        const trackText = c.current_track || c.last_track || '—';
+        return `
+          <div class="dev-item ${c.blocked ? 'dev-item--blocked' : ''}">
+            <div class="dev-item-head">
+              <div class="dev-item-title-wrap">
+                <div class="dev-item-title-row">
+                  <span class="dev-item-title">${escapeHtml(displayTitle)}</span>
+                  <span class="badge badge--neutral mono">${escapeHtml(c.ip)}</span>
+                  ${c.device_name ? `<span class="badge badge--accent">Khóa: ${escapeHtml(c.device_name)}</span>` : ''}
+                  ${statusBadge}
+                </div>
+                <div class="dev-item-meta">
+                  <span>Lượt phát: <strong>${Number(c.play_count) || 0}</strong></span>
+                  <span>Hành động: <span class="mono">${escapeHtml(c.last_action || '--')}</span></span>
+                  <span>Hoạt động: ${escapeHtml(formatRelativeTime(c.last_seen))}</span>
+                </div>
+                <div class="dev-item-meta">
+                  <span>${isPlaying ? 'Đang nghe' : 'Gần nhất'}: <strong>${escapeHtml(trackText)}</strong></span>
+                  ${c.user_agent ? `<span>UA: <span class="mono">${escapeHtml(c.user_agent)}</span></span>` : ''}
+                </div>
+              </div>
+              <div class="dev-actions">
+                <button type="button" class="btn btn--secondary btn--sm" data-dev-action="label-client" data-ip="${escapeHtml(c.ip)}" data-name="${escapeHtml(c.name || '')}">Đặt tên</button>
+                <button type="button" class="btn ${c.blocked ? 'btn--primary' : 'btn--danger-soft'} btn--sm" data-dev-action="toggle-block" data-ip="${escapeHtml(c.ip)}" data-blocked="${c.blocked ? '1' : '0'}">${c.blocked ? 'Mở chặn' : 'Chặn IP'}</button>
+                <button type="button" class="btn btn--ghost btn--sm" data-dev-action="delete-client" data-ip="${escapeHtml(c.ip)}">Xóa</button>
+              </div>
+            </div>
+          </div>`;
+      }).join('');
+    }
+  }
+
+  function openEditKeyModal(id) {
+    const keys = (state.devicesData && Array.isArray(state.devicesData.keys)) ? state.devicesData.keys : [];
+    const target = keys.find((k) => k.id === id);
+    if (!target) return;
+    state.editKeyTargetId = id;
+    $('dev-key-edit-name').value = target.name || '';
+    $('dev-key-edit-max').value = String(Number(target.max_streams) || 0);
+    $('device-key-modal').classList.remove('hidden');
+    window.setTimeout(() => $('dev-key-edit-name').focus(), 40);
+  }
+
+  function closeEditKeyModal() {
+    state.editKeyTargetId = null;
+    $('device-key-modal').classList.add('hidden');
+  }
+
+  function openEditClientModal(ip, name) {
+    state.editClientTargetIP = ip;
+    $('dev-client-edit-ip').textContent = `IP: ${ip}`;
+    $('dev-client-edit-name').value = name || '';
+    $('device-client-modal').classList.remove('hidden');
+    window.setTimeout(() => $('dev-client-edit-name').focus(), 40);
+  }
+
+  function closeEditClientModal() {
+    state.editClientTargetIP = null;
+    $('device-client-modal').classList.add('hidden');
+  }
+
+  function bindDevices() {
+    $('btn-devices-refresh').addEventListener('click', () => loadDevices());
+
+    $('dev-key-create-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = $('dev-key-name').value.trim();
+      const maxStreams = Math.max(0, Math.min(16, Number($('dev-key-max').value) || 0));
+      if (!name) {
+        showToast('Vui lòng nhập tên thiết bị.', 'warning');
+        return;
+      }
+      const btn = $('btn-dev-key-create');
+      setButtonLoading(btn, true, 'Đang tạo...');
+      try {
+        await apiJson('/api/admin/devices/keys', {
+          method: 'POST',
+          body: { name, max_streams: maxStreams },
+        });
+        $('dev-key-name').value = '';
+        $('dev-key-max').value = '0';
+        showToast(`Đã tạo khóa thiết bị "${name}"!`, 'success');
+        await loadDevices();
+      } catch (err) {
+        showToast(`Tạo khóa thất bại: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(btn, false);
+      }
+    });
+
+    $('dev-keys-list').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-dev-action]');
+      if (!btn) return;
+      const action = btn.dataset.devAction;
+      if (action === 'copy-lan' || action === 'copy-ext') {
+        const ok = await copyToClipboard(btn.dataset.url || '');
+        showToast(ok ? 'Đã sao chép đường dẫn thiết bị!' : 'Không thể sao chép tự động.', ok ? 'success' : 'warning');
+        return;
+      }
+      if (action === 'edit-key') {
+        openEditKeyModal(btn.dataset.id);
+        return;
+      }
+      if (action === 'toggle-key') {
+        const enabled = btn.dataset.enabled !== '1';
+        try {
+          await apiJson('/api/admin/devices/keys/update', {
+            method: 'POST',
+            body: { id: btn.dataset.id, enabled },
+          });
+          showToast(enabled ? 'Đã bật khóa thiết bị.' : 'Đã tắt khóa thiết bị.', 'success');
+          await loadDevices({ silent: true });
+        } catch (err) {
+          showToast(`Thao tác thất bại: ${err.message}`, 'error');
+        }
+        return;
+      }
+      if (action === 'rotate-key') {
+        const confirmed = await confirmDialog({
+          title: 'Đổi mã khóa thiết bị',
+          message: `Đổi mã mới cho "${btn.dataset.name}"? Đường dẫn cũ trên thiết bị sẽ ngừng hoạt động ngay.`,
+          okText: 'Đổi mã',
+        });
+        if (!confirmed) return;
+        try {
+          await apiJson('/api/admin/devices/keys/update', {
+            method: 'POST',
+            body: { id: btn.dataset.id, rotate_key: true },
+          });
+          showToast('Đã đổi mã khóa thiết bị mới!', 'success');
+          await loadDevices({ silent: true });
+        } catch (err) {
+          showToast(`Đổi mã thất bại: ${err.message}`, 'error');
+        }
+        return;
+      }
+      if (action === 'delete-key') {
+        const confirmed = await confirmDialog({
+          title: 'Xóa khóa thiết bị',
+          message: `Bạn chắc chắn muốn xóa khóa "${btn.dataset.name}"?`,
+          okText: 'Xóa khóa',
+        });
+        if (!confirmed) return;
+        try {
+          await apiJson(`/api/admin/devices/keys?id=${encodeURIComponent(btn.dataset.id)}`, {
+            method: 'DELETE',
+          });
+          showToast('Đã xóa khóa thiết bị.', 'success');
+          await loadDevices({ silent: true });
+        } catch (err) {
+          showToast(`Xóa khóa thất bại: ${err.message}`, 'error');
+        }
+      }
+    });
+
+    $('dev-clients-list').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-dev-action]');
+      if (!btn) return;
+      const action = btn.dataset.devAction;
+      const ip = btn.dataset.ip;
+      if (action === 'label-client') {
+        openEditClientModal(ip, btn.dataset.name || '');
+        return;
+      }
+      if (action === 'toggle-block') {
+        const nextBlocked = btn.dataset.blocked !== '1';
+        if (nextBlocked) {
+          const confirmed = await confirmDialog({
+            title: 'Chặn thiết bị theo IP',
+            message: `Chặn mọi yêu cầu phát nhạc/tìm kiếm từ IP ${ip}?`,
+            okText: 'Chặn IP',
+          });
+          if (!confirmed) return;
+        }
+        try {
+          await apiJson('/api/admin/devices/client', {
+            method: 'POST',
+            body: { ip, blocked: nextBlocked },
+          });
+          showToast(nextBlocked ? `Đã chặn IP ${ip}.` : `Đã mở chặn IP ${ip}.`, 'success');
+          await loadDevices({ silent: true });
+        } catch (err) {
+          showToast(`Thao tác thất bại: ${err.message}`, 'error');
+        }
+        return;
+      }
+      if (action === 'delete-client') {
+        const confirmed = await confirmDialog({
+          title: 'Xóa lịch sử thiết bị',
+          message: `Xóa bản ghi IP ${ip} khỏi danh sách?`,
+          okText: 'Xóa',
+        });
+        if (!confirmed) return;
+        try {
+          await apiJson(`/api/admin/devices/client?ip=${encodeURIComponent(ip)}`, {
+            method: 'DELETE',
+          });
+          showToast(`Đã xóa bản ghi IP ${ip}.`, 'success');
+          await loadDevices({ silent: true });
+        } catch (err) {
+          showToast(`Xóa thất bại: ${err.message}`, 'error');
+        }
+      }
+    });
+
+    $('device-key-modal-cancel').addEventListener('click', closeEditKeyModal);
+    $('device-key-modal').addEventListener('click', (e) => {
+      if (e.target === $('device-key-modal')) closeEditKeyModal();
+    });
+    $('device-key-modal-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!state.editKeyTargetId) return;
+      const name = $('dev-key-edit-name').value.trim();
+      const maxStreams = Math.max(0, Math.min(16, Number($('dev-key-edit-max').value) || 0));
+      if (!name) {
+        showToast('Tên thiết bị không được để trống.', 'warning');
+        return;
+      }
+      try {
+        await apiJson('/api/admin/devices/keys/update', {
+          method: 'POST',
+          body: { id: state.editKeyTargetId, name, max_streams: maxStreams },
+        });
+        closeEditKeyModal();
+        showToast('Đã cập nhật khóa thiết bị!', 'success');
+        await loadDevices({ silent: true });
+      } catch (err) {
+        showToast(`Cập nhật thất bại: ${err.message}`, 'error');
+      }
+    });
+
+    $('device-client-modal-cancel').addEventListener('click', closeEditClientModal);
+    $('device-client-modal').addEventListener('click', (e) => {
+      if (e.target === $('device-client-modal')) closeEditClientModal();
+    });
+    $('device-client-modal-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!state.editClientTargetIP) return;
+      const ip = state.editClientTargetIP;
+      const name = $('dev-client-edit-name').value.trim();
+      try {
+        await apiJson('/api/admin/devices/client', {
+          method: 'POST',
+          body: { ip, name },
+        });
+        closeEditClientModal();
+        showToast(`Đã lưu tên cho IP ${ip}!`, 'success');
+        await loadDevices({ silent: true });
+      } catch (err) {
+        showToast(`Lưu tên thất bại: ${err.message}`, 'error');
+      }
+    });
+  }
+
+  /* -------------------------------------------------------------------------- */
   /* Bootstrap                                                                  */
   /* -------------------------------------------------------------------------- */
 
@@ -2122,6 +2522,7 @@
     bindAuth();
     bindNavigation();
     bindOverview();
+    bindDevices();
     bindYouTube();
     bindLibrary();
     bindCookies();

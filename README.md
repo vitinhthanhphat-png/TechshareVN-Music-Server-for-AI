@@ -18,6 +18,7 @@ Phát hành hoàn toàn miễn phí vào phạm vi công cộng theo giấy phé
 - **YouTube Video Player**: Xem và phát video trực tiếp với tùy chọn độ phân giải **`360p` / `480p` / `720p`** kèm chế độ **embed** gọn nhẹ.
 - **Quản lý kho nhạc nội bộ**: Upload, duyệt và xóa file nhạc `MP3`, `FLAC`, `M4A` ngay trên giao diện Web Admin hoặc chép thẳng vào thư mục `./music`.
 - **Quản lý `cookies.txt` an toàn**: Tải lên, kiểm tra trạng thái và xóa cookie YouTube ngay trong `/admin` để xử lý giới hạn độ tuổi / chống bot từ YouTube.
+- **Quản lý thiết bị (v1.0.1+)**: Theo dõi thời gian thực thiết bị đang phát theo IP (đặt tên, chặn/mở chặn) và cấp **khóa truy cập riêng** (`/k/<ma-thiet-bi>`) cho từng loa/robot với giới hạn luồng, bật/tắt, đổi mã và thu hồi độc lập.
 - **Tự cập nhật `yt-dlp` zero-downtime**: Nâng cấp `yt-dlp` trực tiếp trong `/data/ytdlp/.venv` mà không cần build lại Docker image hay ngắt dịch vụ.
 - **Tự cập nhật App binary từ GitHub Releases**: Kiểm tra phiên bản mới, xác thực **SHA-256** qua `SHA256SUMS`, chạy supervisor với cơ chế **Auto-Rollback** nếu bản mới khởi động lỗi.
 

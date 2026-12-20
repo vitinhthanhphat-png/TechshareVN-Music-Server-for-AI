@@ -22,6 +22,7 @@ import (
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/api"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/auth"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/config"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/devices"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/library"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/loghub"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/media"
@@ -132,6 +133,12 @@ func runServer(host string, port int) int {
 	}
 
 	lib := library.New(paths.MusicDir, log)
+	devMgr, err := devices.NewManager(paths.ConfigDir)
+	if err != nil {
+		log.Error("failed to initialize devices manager: %v", err)
+		return 1
+	}
+	defer devMgr.Close()
 	radioSvc := radio.NewService(store, log)
 	cfg := store.Get()
 	streamer := media.NewStreamer(ytdlpMgr, ffmpegBin, cfg.MaxConcurrentStreams, log)
@@ -148,7 +155,7 @@ func runServer(host string, port int) int {
 	})
 	upd.StartScheduler(ctx)
 
-	apiSrv := api.NewServer(store, authMgr, log, ytdlpMgr, streamer, lib, radioSvc, upd, ffmpegBin, port)
+	apiSrv := api.NewServer(store, authMgr, log, ytdlpMgr, streamer, lib, devMgr, radioSvc, upd, ffmpegBin, port)
 	addr := fmt.Sprintf("%s:%d", host, port)
 	httpSrv := &http.Server{
 		Addr:              addr,

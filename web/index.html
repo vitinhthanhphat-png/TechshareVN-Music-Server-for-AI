@@ -102,6 +102,11 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"></rect><rect x="14" y="3" width="7" height="7" rx="1.5"></rect><rect x="3" y="14" width="7" height="7" rx="1.5"></rect><rect x="14" y="14" width="7" height="7" rx="1.5"></rect></svg>
           <span>Tổng quan</span>
         </button>
+        <button type="button" class="nav-item" data-tab="devices" role="tab" aria-selected="false" aria-controls="panel-devices">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="2" width="16" height="20" rx="2"></rect><circle cx="12" cy="8" r="2.2"></circle><circle cx="12" cy="15.5" r="3.5"></circle></svg>
+          <span>Thiết bị</span>
+          <span id="nav-devices-badge" class="badge badge--accent hidden">0</span>
+        </button>
         <button type="button" class="nav-item" data-tab="youtube" role="tab" aria-selected="false" aria-controls="panel-youtube">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="4"></rect><polygon points="10,9 16,12 10,15" fill="currentColor" stroke="none"></polygon></svg>
           <span>YouTube &amp; Video</span>
@@ -156,6 +161,7 @@
       </div>
       <nav class="mobile-nav" aria-label="Điều hướng di động">
         <button type="button" class="nav-pill active" data-tab="overview">Tổng quan</button>
+        <button type="button" class="nav-pill" data-tab="devices">Thiết bị</button>
         <button type="button" class="nav-pill" data-tab="youtube">YouTube &amp; Video</button>
         <button type="button" class="nav-pill" data-tab="library">Kho nhạc</button>
         <button type="button" class="nav-pill" data-tab="cookies">Cookies</button>
@@ -276,7 +282,66 @@
         </div>
       </section>
 
-      <!-- TAB 2: YOUTUBE & VIDEO -->
+      <!-- TAB 2: THIẾT BỊ -->
+      <section id="panel-devices" class="tab-panel" role="tabpanel" aria-labelledby="tab-title-devices">
+        <div class="page-header">
+          <div>
+            <h1 id="tab-title-devices" class="page-title">Quản lý thiết bị</h1>
+            <p class="page-subtitle">Cấp khóa truy cập riêng cho từng loa/robot và theo dõi, đặt tên hoặc chặn thiết bị theo IP.</p>
+          </div>
+          <div class="toolbar">
+            <span id="dev-stat-active" class="badge badge--success">Đang phát: 0</span>
+            <span id="dev-stat-blocked" class="badge badge--danger">Đã chặn: 0</span>
+            <button id="btn-devices-refresh" type="button" class="btn btn--secondary btn--sm">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg>
+              <span>Làm mới</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Card 1: Device Keys -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Khóa truy cập theo thiết bị (Device Keys)</h2>
+              <p class="card-desc">Mỗi loa/robot dùng đường dẫn riêng <code>/k/&lt;ma-thiet-bi&gt;</code> để theo dõi, giới hạn luồng hoặc thu hồi độc lập mà không ảnh hưởng thiết bị khác.</p>
+            </div>
+          </div>
+
+          <form id="dev-key-create-form" class="dev-create-form" novalidate>
+            <div class="field">
+              <label for="dev-key-name">Tên thiết bị</label>
+              <input id="dev-key-name" type="text" class="input" placeholder="Ví dụ: Loa R1 Phòng khách" maxlength="80" required>
+            </div>
+            <div class="field dev-max-field">
+              <label for="dev-key-max">Giới hạn luồng</label>
+              <input id="dev-key-max" type="number" class="input" min="0" max="16" value="0" title="0 = theo cấu hình chung của máy chủ">
+            </div>
+            <div class="field dev-submit-field">
+              <button id="btn-dev-key-create" type="submit" class="btn btn--primary">+ Tạo khóa thiết bị</button>
+            </div>
+          </form>
+
+          <div id="dev-keys-list" class="dev-list mt-16">
+            <div class="muted small">Đang tải danh sách khóa thiết bị...</div>
+          </div>
+        </div>
+
+        <!-- Card 2: Connected Clients by IP -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Thiết bị đã kết nối theo IP (LAN / Internet)</h2>
+              <p class="card-desc">Tự động ghi nhận các IP từng gọi API phát nhạc, tìm kiếm hoặc Radio. Đặt tên gợi nhớ hoặc chặn các thiết bị lạ.</p>
+            </div>
+          </div>
+          <div id="dev-clients-list" class="dev-list">
+            <div class="muted small">Đang tải danh sách thiết bị...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: YOUTUBE & VIDEO -->
       <section id="panel-youtube" class="tab-panel" role="tabpanel" aria-labelledby="tab-title-youtube">
         <div class="page-header">
           <div>
@@ -829,6 +894,41 @@
       <p id="restart-overlay-msg" class="modal-message">Hệ thống đang áp dụng phiên bản mới. Trang sẽ tự động tải lại khi sẵn sàng.</p>
       <div id="restart-overlay-status" class="muted small mono mt-12">Đang kiểm tra /health...</div>
     </div>
+  </div>
+
+  <!-- Device Key Edit Modal -->
+  <div id="device-key-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="device-key-modal-title">
+    <form id="device-key-modal-form" class="modal-card" novalidate>
+      <h3 id="device-key-modal-title" class="modal-title">Chỉnh sửa khóa thiết bị</h3>
+      <div class="field mt-12">
+        <label for="dev-key-edit-name">Tên thiết bị</label>
+        <input id="dev-key-edit-name" type="text" class="input" required maxlength="80">
+      </div>
+      <div class="field mt-12">
+        <label for="dev-key-edit-max">Giới hạn luồng đồng thời (0 = theo cấu hình chung)</label>
+        <input id="dev-key-edit-max" type="number" class="input" min="0" max="16" value="0">
+      </div>
+      <div class="modal-actions">
+        <button id="device-key-modal-cancel" type="button" class="btn btn--ghost">Hủy</button>
+        <button type="submit" class="btn btn--primary">Lưu thay đổi</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Client IP Label Modal -->
+  <div id="device-client-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="device-client-modal-title">
+    <form id="device-client-modal-form" class="modal-card" novalidate>
+      <h3 id="device-client-modal-title" class="modal-title">Đặt tên thiết bị</h3>
+      <p id="dev-client-edit-ip" class="muted small mono mt-8"></p>
+      <div class="field mt-12">
+        <label for="dev-client-edit-name">Tên gợi nhớ (để trống nếu muốn xóa tên)</label>
+        <input id="dev-client-edit-name" type="text" class="input" maxlength="80" placeholder="Ví dụ: Robot Xiaozhi Phòng ngủ">
+      </div>
+      <div class="modal-actions">
+        <button id="device-client-modal-cancel" type="button" class="btn btn--ghost">Hủy</button>
+        <button type="submit" class="btn btn--primary">Lưu tên</button>
+      </div>
+    </form>
   </div>
 
   <!-- Toast Stack -->

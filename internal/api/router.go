@@ -18,6 +18,7 @@ import (
 
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/auth"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/config"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/devices"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/library"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/loghub"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/media"
@@ -33,8 +34,9 @@ const maxCookiesBytes = 5 << 20 // 5 MB
 type ctxKey string
 
 const (
-	ctxKeyPrefix  ctxKey = "bridge_prefix"
-	ctxKeyHasKey  ctxKey = "has_valid_bridge_key"
+	ctxKeyPrefix   ctxKey = "bridge_prefix"
+	ctxKeyHasKey   ctxKey = "has_valid_bridge_key"
+	ctxKeyDeviceID ctxKey = "device_key_id"
 )
 
 // Server wires all HTTP routes for the public API, Web Admin UI, and Admin API.
@@ -45,6 +47,7 @@ type Server struct {
 	ytdlpMgr  *ytdlp.Manager
 	streamer  *media.Streamer
 	lib       *library.Library
+	devMgr    *devices.Manager
 	radioSvc  *radio.Service
 	updater   *updater.Updater
 	ffmpegBin string
@@ -62,6 +65,7 @@ func NewServer(
 	ytdlpMgr *ytdlp.Manager,
 	streamer *media.Streamer,
 	lib *library.Library,
+	devMgr *devices.Manager,
 	radioSvc *radio.Service,
 	upd *updater.Updater,
 	ffmpegBin string,
@@ -74,6 +78,7 @@ func NewServer(
 		ytdlpMgr:  ytdlpMgr,
 		streamer:  streamer,
 		lib:       lib,
+		devMgr:    devMgr,
 		radioSvc:  radioSvc,
 		updater:   upd,
 		ffmpegBin: ffmpegBin,
@@ -94,17 +99,28 @@ func (s *Server) Handler() http.Handler {
 			rest := path[3:]
 			key, tail, hasSlash := strings.Cut(rest, "/")
 			bridgeKey := s.store.Get().BridgeKey
-			if key == "" || subtle.ConstantTimeCompare([]byte(key), []byte(bridgeKey)) != 1 {
-				s.log.Warn("forbidden (invalid bridge key) from %s", auth.ClientIP(r))
-				setCORSHeaders(w)
-				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
-				return
+			ctx := r.Context()
+			matchedGlobal := key != "" && subtle.ConstantTimeCompare([]byte(key), []byte(bridgeKey)) == 1
+			if !matchedGlobal {
+				dk, ok := s.devMgr.MatchKey(key)
+				if !ok {
+					s.log.Warn("forbidden (invalid key) from %s", auth.ClientIP(r))
+					setCORSHeaders(w)
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+					return
+				}
+				if !dk.Enabled {
+					s.log.Warn("forbidden (disabled device %q) from %s", dk.Name, auth.ClientIP(r))
+					setCORSHeaders(w)
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "device disabled"})
+					return
+				}
+				ctx = context.WithValue(ctx, ctxKeyDeviceID, dk.ID)
 			}
 			prefix := "/k/" + key
-			r2 := r.Clone(context.WithValue(
-				context.WithValue(r.Context(), ctxKeyPrefix, prefix),
-				ctxKeyHasKey, true,
-			))
+			ctx = context.WithValue(ctx, ctxKeyPrefix, prefix)
+			ctx = context.WithValue(ctx, ctxKeyHasKey, true)
+			r2 := r.Clone(ctx)
 			if hasSlash {
 				r2.URL.Path = "/" + tail
 			} else {
@@ -165,6 +181,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/admin/updates/rollback", s.adminAuth(s.handleAdminUpdatesRollback))
 	s.mux.HandleFunc("GET /api/admin/settings", s.adminAuth(s.handleAdminSettingsGet))
 	s.mux.HandleFunc("POST /api/admin/settings", s.adminAuth(s.handleAdminSettingsSave))
+	s.mux.HandleFunc("GET /api/admin/devices", s.adminAuth(s.handleAdminDevicesGet))
+	s.mux.HandleFunc("POST /api/admin/devices/client", s.adminAuth(s.handleAdminDeviceClientUpdate))
+	s.mux.HandleFunc("DELETE /api/admin/devices/client", s.adminAuth(s.handleAdminDeviceClientDelete))
+	s.mux.HandleFunc("POST /api/admin/devices/keys", s.adminAuth(s.handleAdminDeviceKeyCreate))
+	s.mux.HandleFunc("POST /api/admin/devices/keys/update", s.adminAuth(s.handleAdminDeviceKeyUpdate))
+	s.mux.HandleFunc("DELETE /api/admin/devices/keys", s.adminAuth(s.handleAdminDeviceKeyDelete))
 }
 
 func (s *Server) public(next http.HandlerFunc) http.HandlerFunc {
@@ -178,10 +200,31 @@ func (s *Server) public(next http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
+		clientIP := auth.ClientIP(r)
+		if !s.authMgr.IsAuthenticated(r) && s.devMgr.IsIPBlocked(clientIP) {
+			s.log.Warn("forbidden (blocked IP) from %s on %s", clientIP, r.URL.Path)
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "device blocked"})
+			return
+		}
 		if !s.checkBridgeAccess(r) {
-			s.log.Warn("forbidden (missing/invalid key) from %s on %s", auth.ClientIP(r), r.URL.Path)
+			s.log.Warn("forbidden (missing/invalid key) from %s on %s", clientIP, r.URL.Path)
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 			return
+		}
+		deviceID, _ := r.Context().Value(ctxKeyDeviceID).(string)
+		switch r.URL.Path {
+		case "/health":
+			// Only record external/device health checks when called via key or non-loopback so Docker healthcheck stays quiet.
+			if deviceID != "" || (clientIP != "127.0.0.1" && clientIP != "::1") {
+				s.devMgr.RecordActivity(clientIP, r.UserAgent(), deviceID, "health", "")
+			}
+		case "/search":
+			s.devMgr.RecordActivity(clientIP, r.UserAgent(), deviceID, "search", strings.TrimSpace(r.URL.Query().Get("q")))
+		case "/radio":
+			s.devMgr.RecordActivity(clientIP, r.UserAgent(), deviceID, "radio", strings.TrimSpace(r.URL.Query().Get("q")))
+		case "/stream_pcm":
+			track := strings.TrimSpace(r.URL.Query().Get("song") + " " + r.URL.Query().Get("artist"))
+			s.devMgr.RecordActivity(clientIP, r.UserAgent(), deviceID, "voice", track)
 		}
 		next(w, r)
 	}
@@ -330,6 +373,17 @@ func (s *Server) handleStreamAudio(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad id"})
 		return
 	}
+	deviceID, _ := r.Context().Value(ctxKeyDeviceID).(string)
+	label := vid
+	if label == "" {
+		label = rawURL
+	}
+	release, status, errMsg := s.devMgr.BeginStream(auth.ClientIP(r), r.UserAgent(), deviceID, "audio", label, s.authMgr.IsAuthenticated(r))
+	if status != 0 {
+		writeJSON(w, status, map[string]string{"error": errMsg})
+		return
+	}
+	defer release()
 	if err := s.streamer.StreamAudio(w, r, vid, rawURL); err != nil {
 		if errors.Is(err, media.ErrBusy) {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
@@ -358,6 +412,13 @@ func (s *Server) handleStreamVideo(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "q must be 360, 480, or 720"})
 		return
 	}
+	deviceID, _ := r.Context().Value(ctxKeyDeviceID).(string)
+	release, status, errMsg := s.devMgr.BeginStream(auth.ClientIP(r), r.UserAgent(), deviceID, "video", vid+" ("+q+"p)", s.authMgr.IsAuthenticated(r))
+	if status != 0 {
+		writeJSON(w, status, map[string]string{"error": errMsg})
+		return
+	}
+	defer release()
 	if err := s.streamer.StreamVideo(w, r, vid, q); err != nil {
 		if errors.Is(err, media.ErrBusy) {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
@@ -399,6 +460,13 @@ func (s *Server) handleLibraryFind(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLibraryStream(w http.ResponseWriter, r *http.Request) {
 	rel := r.URL.Query().Get("f")
+	deviceID, _ := r.Context().Value(ctxKeyDeviceID).(string)
+	release, status, errMsg := s.devMgr.BeginStream(auth.ClientIP(r), r.UserAgent(), deviceID, "library", rel, s.authMgr.IsAuthenticated(r))
+	if status != 0 {
+		writeJSON(w, status, map[string]string{"error": errMsg})
+		return
+	}
+	defer release()
 	if err := s.lib.StreamFile(w, r, rel, s.ffmpegBin); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 	}
@@ -588,6 +656,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	runtime.ReadMemStats(&ms)
 	musicCount, musicBytes := s.lib.Stats()
 	cookies := s.store.CookiesInfo()
+	_, _, activeDevices, _ := s.devMgr.Snapshot()
 
 	lanIP := detectLANIP()
 	lanURL := fmt.Sprintf("http://%s:%d", lanIP, s.port)
@@ -606,6 +675,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"mem_alloc_mb":          float64(ms.Alloc) / (1024 * 1024),
 		"mem_sys_mb":            float64(ms.Sys) / (1024 * 1024),
 		"active_streams":        s.streamer.Active(),
+		"active_devices":        activeDevices,
 		"max_streams":           s.streamer.MaxStreams(),
 		"music_count":           musicCount,
 		"music_bytes":           musicBytes,
@@ -981,6 +1051,104 @@ func (s *Server) handleAdminSettingsSave(w http.ResponseWriter, r *http.Request)
 		"auto_update_hour":       cfg.AutoUpdateHour,
 		"custom_radios":          cfg.CustomRadios,
 	})
+}
+
+// ===================== Web Admin Device Management =====================
+
+func (s *Server) handleAdminDevicesGet(w http.ResponseWriter, r *http.Request) {
+	clients, keys, activeClients, blockedCount := s.devMgr.Snapshot()
+	lanIP := detectLANIP()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"clients":           clients,
+		"keys":              keys,
+		"active_clients":    activeClients,
+		"blocked_count":     blockedCount,
+		"lan_base_url":      fmt.Sprintf("http://%s:%d", lanIP, s.port),
+		"external_base_url": "https://<your-domain>",
+	})
+}
+
+func (s *Server) handleAdminDeviceClientUpdate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		IP      string  `json:"ip"`
+		Name    *string `json:"name"`
+		Blocked *bool   `json:"blocked"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	rec, err := s.devMgr.UpdateClient(body.IP, body.Name, body.Blocked)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if body.Blocked != nil {
+		if *body.Blocked {
+			s.log.Warn("admin blocked IP %s (%s)", rec.IP, rec.Name)
+		} else {
+			s.log.Info("admin unblocked IP %s (%s)", rec.IP, rec.Name)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "client": rec})
+}
+
+func (s *Server) handleAdminDeviceClientDelete(w http.ResponseWriter, r *http.Request) {
+	ip := strings.TrimSpace(r.URL.Query().Get("ip"))
+	if err := s.devMgr.DeleteClient(ip); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAdminDeviceKeyCreate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name       string `json:"name"`
+		MaxStreams int    `json:"max_streams"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	dk, err := s.devMgr.CreateKey(body.Name, body.MaxStreams)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.log.Info("admin created device key %q", dk.Name)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key": dk})
+}
+
+func (s *Server) handleAdminDeviceKeyUpdate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID         string  `json:"id"`
+		Name       *string `json:"name"`
+		Enabled    *bool   `json:"enabled"`
+		MaxStreams *int    `json:"max_streams"`
+		RotateKey  bool    `json:"rotate_key"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	dk, err := s.devMgr.UpdateKey(body.ID, body.Name, body.Enabled, body.MaxStreams, body.RotateKey)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.log.Info("admin updated device key %q (enabled=%v, rotated=%v)", dk.Name, dk.Enabled, body.RotateKey)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key": dk})
+}
+
+func (s *Server) handleAdminDeviceKeyDelete(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if err := s.devMgr.DeleteKey(id); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	s.log.Info("admin deleted device key %s", id)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // ===================== Helpers =====================
