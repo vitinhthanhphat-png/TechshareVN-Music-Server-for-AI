@@ -1,0 +1,559 @@
+package media
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/config"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/loghub"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/security"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/ytdlp"
+)
+
+const defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+// ErrBusy is returned when all concurrent stream slots are occupied.
+var ErrBusy = errors.New("server is busy, max concurrent streams reached")
+
+// Streamer handles audio and video transcoding/proxying with concurrency limits.
+type Streamer struct {
+	ytdlp     *ytdlp.Manager
+	log       *loghub.Hub
+	ffmpegBin string
+
+	semMu       sync.RWMutex
+	sem         chan struct{}
+	active      atomic.Int64
+	proxyClient *http.Client
+}
+
+// NewStreamer creates a Streamer with a semaphore sized to maxStreams.
+func NewStreamer(ytdlpMgr *ytdlp.Manager, ffmpegBin string, maxStreams int, log *loghub.Hub) *Streamer {
+	maxStreams = config.ClampStreams(maxStreams)
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	transport := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           security.SafeDialContext(dialer),
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   0, // Allow long-running video/audio stream bodies.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return security.ValidateExternalURL(req.URL.String())
+		},
+	}
+	return &Streamer{
+		ytdlp:       ytdlpMgr,
+		log:         log,
+		ffmpegBin:   ffmpegBin,
+		sem:         make(chan struct{}, maxStreams),
+		proxyClient: client,
+	}
+}
+
+// Resize updates the concurrency semaphore capacity cleanly for future streams.
+func (s *Streamer) Resize(maxStreams int) {
+	maxStreams = config.ClampStreams(maxStreams)
+	s.semMu.Lock()
+	if cap(s.sem) != maxStreams {
+		s.sem = make(chan struct{}, maxStreams)
+	}
+	s.semMu.Unlock()
+}
+
+// Active returns the number of currently active streams.
+func (s *Streamer) Active() int {
+	return int(s.active.Load())
+}
+
+// MaxStreams returns the current semaphore capacity.
+func (s *Streamer) MaxStreams() int {
+	s.semMu.RLock()
+	defer s.semMu.RUnlock()
+	return cap(s.sem)
+}
+
+func (s *Streamer) tryAcquire() (func(), bool) {
+	s.semMu.RLock()
+	ch := s.sem
+	s.semMu.RUnlock()
+	select {
+	case ch <- struct{}{}:
+		s.active.Add(1)
+		return func() {
+			<-ch
+			s.active.Add(-1)
+		}, true
+	default:
+		return nil, false
+	}
+}
+
+// StreamAudio resolves and transcodes audio to MP3 24kHz mono 64k for robot speakers.
+func (s *Streamer) StreamAudio(w http.ResponseWriter, r *http.Request, vid, rawURL string) error {
+	if vid != "" && !security.ValidYouTubeID(vid) {
+		return errors.New("invalid YouTube video id")
+	}
+	if rawURL != "" {
+		if err := security.ValidateExternalURL(rawURL); err != nil {
+			return fmt.Errorf("blocked URL: %w", err)
+		}
+		if vid == "" {
+			if resolvedURL, err := s.resolveSafeRedirects(r.Context(), rawURL); err != nil {
+				return fmt.Errorf("blocked URL: %w", err)
+			} else if resolvedURL != "" {
+				rawURL = resolvedURL
+			}
+		}
+	}
+	if s.ffmpegBin == "" {
+		return errors.New("ffmpeg not available")
+	}
+	release, ok := s.tryAcquire()
+	if !ok {
+		return ErrBusy
+	}
+	defer release()
+
+	cacheKey := vid
+	if cacheKey == "" {
+		cacheKey = rawURL
+	}
+
+	var cmd *exec.Cmd
+	var stdout io.ReadCloser
+	var first []byte
+	var title string
+
+	for attempt := 0; attempt < 2; attempt++ {
+		res, err := s.ytdlp.ResolveAudio(r.Context(), vid, rawURL)
+		if err != nil {
+			return err
+		}
+		if err := security.ValidateExternalURL(res.URL); err != nil {
+			return fmt.Errorf("blocked resolved stream URL: %w", err)
+		}
+		title = res.Title
+
+		args := []string{"-hide_banner", "-loglevel", "error", "-protocol_whitelist", "http,https,tcp,tls,crypto"}
+		args = append(args, netOpts(res.URL, res.HTTPHeaders)...)
+		args = append(args, "-i", res.URL, "-vn", "-ac", "1", "-ar", "24000", "-b:a", "64k", "-f", "mp3", "pipe:1")
+
+		c := exec.CommandContext(r.Context(), s.ffmpegBin, args...)
+		pipe, pipeErr := c.StdoutPipe()
+		if pipeErr != nil {
+			return pipeErr
+		}
+		if startErr := c.Start(); startErr != nil {
+			_ = pipe.Close()
+			return startErr
+		}
+
+		peek := make([]byte, 4096)
+		n, _ := readAtLeastOneChunk(pipe, peek)
+		if n > 0 {
+			cmd = c
+			stdout = pipe
+			first = peek[:n]
+			break
+		}
+
+		_ = c.Process.Kill()
+		_ = c.Wait()
+		if attempt == 0 {
+			s.ytdlp.Invalidate(cacheKey)
+			continue
+		}
+		return errors.New("upstream audio stream returned no data")
+	}
+
+	defer func() {
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		if cmd != nil {
+			_ = cmd.Wait()
+		}
+	}()
+
+	s.log.Info("stream audio: %s", title)
+
+	w.Header().Set("Content-Type", "audio/mpeg")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "close")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Headers", "*")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, _ := w.(http.Flusher)
+	if _, err := w.Write(first); err != nil {
+		return nil
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	buf := make([]byte, 8192)
+	for {
+		n, readErr := stdout.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return nil
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			return nil
+		}
+	}
+}
+
+// StreamVideo streams a YouTube video in progressive MP4 proxy mode (with Range seeking)
+// or fragmented MP4 mux mode via ffmpeg.
+func (s *Streamer) StreamVideo(w http.ResponseWriter, r *http.Request, vid, quality string) error {
+	if !security.ValidYouTubeID(vid) {
+		return errors.New("invalid YouTube video id")
+	}
+	if quality == "" {
+		quality = "360"
+	}
+	if quality != "360" && quality != "480" && quality != "720" {
+		return errors.New("quality must be 360, 480, or 720")
+	}
+
+	release, ok := s.tryAcquire()
+	if !ok {
+		return ErrBusy
+	}
+	defer release()
+
+	cacheKey := vid + ":" + quality
+	res, err := s.ytdlp.ResolveVideo(r.Context(), vid, quality)
+	if err != nil {
+		return err
+	}
+
+	if res.Mode == "progressive" && res.URL != "" {
+		return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, res)
+	}
+	if res.Mode == "mux" && res.VideoURL != "" && res.AudioURL != "" {
+		return s.streamMuxedVideo(w, r, vid, quality, cacheKey, res)
+	}
+	if res.URL != "" {
+		return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, res)
+	}
+	return errors.New("no playable video stream resolved")
+}
+
+func (s *Streamer) streamProgressiveVideo(w http.ResponseWriter, r *http.Request, vid, quality, cacheKey string, res ytdlp.VideoResult) error {
+	var resp *http.Response
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := security.ValidateExternalURL(res.URL); err != nil {
+			return fmt.Errorf("blocked video stream URL: %w", err)
+		}
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, res.URL, nil)
+		if err != nil {
+			return err
+		}
+		applySafeHeaders(req.Header, res.HTTPHeaders)
+		if req.Header.Get("User-Agent") == "" {
+			req.Header.Set("User-Agent", defaultUserAgent)
+		}
+		if rng := r.Header.Get("Range"); rng != "" {
+			req.Header.Set("Range", rng)
+		}
+
+		upstream, doErr := s.proxyClient.Do(req)
+		if doErr != nil {
+			if attempt == 0 {
+				s.ytdlp.Invalidate(cacheKey)
+				refreshed, refErr := s.ytdlp.ResolveVideo(r.Context(), vid, quality)
+				if refErr == nil && refreshed.URL != "" {
+					res = refreshed
+					continue
+				}
+			}
+			return doErr
+		}
+		if (upstream.StatusCode == http.StatusForbidden || upstream.StatusCode == http.StatusGone) && attempt == 0 {
+			_ = upstream.Body.Close()
+			s.ytdlp.Invalidate(cacheKey)
+			refreshed, refErr := s.ytdlp.ResolveVideo(r.Context(), vid, quality)
+			if refErr == nil {
+				if refreshed.Mode == "mux" && refreshed.VideoURL != "" && refreshed.AudioURL != "" {
+					return s.streamMuxedVideo(w, r, vid, quality, cacheKey, refreshed)
+				}
+				if refreshed.URL != "" {
+					res = refreshed
+					continue
+				}
+			}
+			return fmt.Errorf("upstream video returned HTTP %d", upstream.StatusCode)
+		}
+		resp = upstream
+		break
+	}
+	defer resp.Body.Close()
+
+	s.log.Info("stream video (progressive %sp): %s", quality, res.Title)
+
+	ctype := resp.Header.Get("Content-Type")
+	if ctype == "" {
+		ctype = "video/mp4"
+	}
+	w.Header().Set("Content-Type", ctype)
+	if cl := resp.Header.Get("Content-Length"); cl != "" {
+		w.Header().Set("Content-Length", cl)
+	}
+	if cr := resp.Header.Get("Content-Range"); cr != "" {
+		w.Header().Set("Content-Range", cr)
+	}
+	if ar := resp.Header.Get("Accept-Ranges"); ar != "" {
+		w.Header().Set("Accept-Ranges", ar)
+	} else {
+		w.Header().Set("Accept-Ranges", "bytes")
+	}
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Headers", "*")
+	w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges")
+	w.WriteHeader(resp.StatusCode)
+
+	flusher, _ := w.(http.Flusher)
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return nil
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			return nil
+		}
+	}
+}
+
+func (s *Streamer) streamMuxedVideo(w http.ResponseWriter, r *http.Request, vid, quality, cacheKey string, res ytdlp.VideoResult) error {
+	if s.ffmpegBin == "" {
+		return errors.New("ffmpeg not available")
+	}
+	var cmd *exec.Cmd
+	var stdout io.ReadCloser
+	var first []byte
+	title := res.Title
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := security.ValidateExternalURL(res.VideoURL); err != nil {
+			return fmt.Errorf("blocked video stream URL: %w", err)
+		}
+		if err := security.ValidateExternalURL(res.AudioURL); err != nil {
+			return fmt.Errorf("blocked audio stream URL: %w", err)
+		}
+
+		args := []string{"-hide_banner", "-loglevel", "error"}
+		args = append(args, "-protocol_whitelist", "http,https,tcp,tls,crypto")
+		args = append(args, netOpts(res.VideoURL, res.HTTPHeaders)...)
+		args = append(args, "-i", res.VideoURL)
+		args = append(args, "-protocol_whitelist", "http,https,tcp,tls,crypto")
+		args = append(args, netOpts(res.AudioURL, res.HTTPHeaders)...)
+		args = append(args, "-i", res.AudioURL)
+		args = append(args,
+			"-c:v", "copy",
+			"-c:a", "aac", "-b:a", "128k",
+			"-movflags", "frag_keyframe+empty_moov+default_base_moof",
+			"-f", "mp4", "pipe:1",
+		)
+
+		c := exec.CommandContext(r.Context(), s.ffmpegBin, args...)
+		pipe, pipeErr := c.StdoutPipe()
+		if pipeErr != nil {
+			return pipeErr
+		}
+		if startErr := c.Start(); startErr != nil {
+			_ = pipe.Close()
+			return startErr
+		}
+
+		peek := make([]byte, 4096)
+		n, _ := readAtLeastOneChunk(pipe, peek)
+		if n > 0 {
+			cmd = c
+			stdout = pipe
+			first = peek[:n]
+			break
+		}
+		_ = c.Process.Kill()
+		_ = c.Wait()
+		if attempt == 0 {
+			s.ytdlp.Invalidate(cacheKey)
+			refreshed, refErr := s.ytdlp.ResolveVideo(r.Context(), vid, quality)
+			if refErr == nil && refreshed.VideoURL != "" && refreshed.AudioURL != "" {
+				res = refreshed
+				title = refreshed.Title
+				continue
+			}
+		}
+		return errors.New("upstream muxed video stream returned no data")
+	}
+
+	defer func() {
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		if cmd != nil {
+			_ = cmd.Wait()
+		}
+	}()
+
+	s.log.Info("stream video (mux %sp): %s", quality, title)
+
+	w.Header().Set("Content-Type", "video/mp4")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "close")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Headers", "*")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, _ := w.(http.Flusher)
+	if _, err := w.Write(first); err != nil {
+		return nil
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := stdout.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return nil
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			return nil
+		}
+	}
+}
+
+func (s *Streamer) resolveSafeRedirects(parent context.Context, rawURL string) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", defaultUserAgent)
+	req.Header.Set("Range", "bytes=0-0")
+	resp, err := s.proxyClient.Do(req)
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "blocked") || strings.Contains(msg, "only http") || strings.Contains(msg, "userinfo") || strings.Contains(msg, "redirects") {
+			return "", err
+		}
+		// Non-security probe failures (e.g. timeout on quirky radio server) fall back to the already-validated URL.
+		return rawURL, nil
+	}
+	_ = resp.Body.Close()
+	finalURL := resp.Request.URL.String()
+	if err := security.ValidateExternalURL(finalURL); err != nil {
+		return "", err
+	}
+	return finalURL, nil
+}
+
+func readAtLeastOneChunk(r io.Reader, buf []byte) (int, error) {
+	return r.Read(buf)
+}
+
+func netOpts(src string, headers map[string]string) []string {
+	lower := strings.ToLower(src)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return nil
+	}
+	ua := defaultUserAgent
+	var hdrBuilder strings.Builder
+	for k, v := range headers {
+		ck := sanitizeHeaderPart(k)
+		cv := sanitizeHeaderPart(v)
+		if ck == "" || cv == "" {
+			continue
+		}
+		if strings.EqualFold(ck, "User-Agent") {
+			ua = cv
+			continue
+		}
+		if strings.EqualFold(ck, "Accept-Encoding") || strings.EqualFold(ck, "Host") || strings.EqualFold(ck, "Content-Length") {
+			continue
+		}
+		hdrBuilder.WriteString(ck)
+		hdrBuilder.WriteString(": ")
+		hdrBuilder.WriteString(cv)
+		hdrBuilder.WriteString("\r\n")
+	}
+	opts := []string{
+		"-user_agent", ua,
+		"-reconnect", "1",
+		"-reconnect_streamed", "1",
+		"-reconnect_delay_max", "5",
+	}
+	if hdrBuilder.Len() > 0 {
+		opts = append(opts, "-headers", hdrBuilder.String())
+	}
+	return opts
+}
+
+func applySafeHeaders(dst http.Header, src map[string]string) {
+	for k, v := range src {
+		ck := sanitizeHeaderPart(k)
+		cv := sanitizeHeaderPart(v)
+		if ck == "" || cv == "" {
+			continue
+		}
+		if strings.EqualFold(ck, "Host") || strings.EqualFold(ck, "Content-Length") || strings.EqualFold(ck, "Accept-Encoding") {
+			continue
+		}
+		dst.Set(ck, cv)
+	}
+}
+
+func sanitizeHeaderPart(s string) string {
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	return strings.TrimSpace(s)
+}
+
+// CheckFFmpeg verifies that the ffmpeg binary is executable.
+func CheckFFmpeg(ffmpegBin string) bool {
+	if ffmpegBin == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, ffmpegBin, "-version").Run() == nil
+}

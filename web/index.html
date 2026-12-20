@@ -1,0 +1,839 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <title>TechshareVN - Music Server for AI</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230ea5e9'/%3E%3Cpath d='M12 22V11l10-2v11' fill='none' stroke='%230b101b' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='10' cy='22' r='2.5' fill='%230b101b'/%3E%3Ccircle cx='20' cy='20' r='2.5' fill='%230b101b'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/admin/assets/style.css">
+</head>
+<body>
+  <!-- Boot Loader -->
+  <div id="boot-screen" class="boot-screen" role="status" aria-live="polite">
+    <div class="boot-card">
+      <div class="brand-logo brand-logo--lg" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M9 18V6l11-2v12"></path>
+          <circle cx="6.5" cy="18" r="2.5"></circle>
+          <circle cx="17.5" cy="16" r="2.5"></circle>
+        </svg>
+      </div>
+      <div class="spinner" aria-hidden="true"></div>
+      <p class="muted">Đang kết nối máy chủ...</p>
+    </div>
+  </div>
+
+  <!-- Auth Screen (Setup / Login) -->
+  <div id="auth-screen" class="auth-screen hidden">
+    <div class="auth-glow" aria-hidden="true"></div>
+    <main class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-logo brand-logo--lg" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 18V6l11-2v12"></path>
+            <circle cx="6.5" cy="18" r="2.5"></circle>
+            <circle cx="17.5" cy="16" r="2.5"></circle>
+          </svg>
+        </div>
+        <div>
+          <h1 id="auth-app-name" class="auth-app-name">TechshareVN</h1>
+          <p class="auth-subtitle">Music Server for AI <span id="auth-version" class="badge badge--neutral"></span></p>
+        </div>
+      </div>
+
+      <div class="auth-divider"></div>
+
+      <h2 id="auth-heading" class="auth-heading">Đăng nhập quản trị</h2>
+      <p id="auth-desc" class="auth-desc">Nhập mật khẩu quản trị để truy cập bảng điều khiển.</p>
+
+      <div id="auth-error" class="alert alert--danger hidden" role="alert"></div>
+
+      <form id="auth-form" autocomplete="on" novalidate>
+        <div class="field">
+          <label for="auth-password" id="auth-password-label">Mật khẩu quản trị</label>
+          <div class="input-group">
+            <input id="auth-password" type="password" class="input" placeholder="Nhập mật khẩu..." required autocomplete="current-password">
+            <button type="button" class="input-addon-btn" data-toggle-password="auth-password" aria-label="Hiện hoặc ẩn mật khẩu" title="Hiện/ẩn mật khẩu">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="auth-confirm-group" class="field hidden">
+          <label for="auth-password-confirm">Xác nhận mật khẩu</label>
+          <div class="input-group">
+            <input id="auth-password-confirm" type="password" class="input" placeholder="Nhập lại mật khẩu (tối thiểu 6 ký tự)..." autocomplete="new-password">
+            <button type="button" class="input-addon-btn" data-toggle-password="auth-password-confirm" aria-label="Hiện hoặc ẩn mật khẩu xác nhận" title="Hiện/ẩn mật khẩu">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+            </button>
+          </div>
+          <p class="field-hint">Tối thiểu 6 ký tự. Hãy lưu mật khẩu ở nơi an toàn.</p>
+        </div>
+
+        <button id="auth-submit-btn" type="submit" class="btn btn--primary btn--block btn--lg">
+          <span class="btn-label">Đăng nhập</span>
+        </button>
+      </form>
+    </main>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Sidebar (Desktop) -->
+    <aside class="sidebar" aria-label="Điều hướng chính">
+      <div class="sidebar-brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 18V6l11-2v12"></path>
+            <circle cx="6.5" cy="18" r="2.5"></circle>
+            <circle cx="17.5" cy="16" r="2.5"></circle>
+          </svg>
+        </div>
+        <div class="sidebar-brand-text">
+          <div id="sidebar-app-name" class="brand-title">TechshareVN</div>
+          <div class="brand-sub">Music Server <span id="sidebar-version"></span></div>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav" role="tablist" aria-label="Các mục quản trị">
+        <button type="button" class="nav-item active" data-tab="overview" role="tab" aria-selected="true" aria-controls="panel-overview">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"></rect><rect x="14" y="3" width="7" height="7" rx="1.5"></rect><rect x="3" y="14" width="7" height="7" rx="1.5"></rect><rect x="14" y="14" width="7" height="7" rx="1.5"></rect></svg>
+          <span>Tổng quan</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="youtube" role="tab" aria-selected="false" aria-controls="panel-youtube">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="4"></rect><polygon points="10,9 16,12 10,15" fill="currentColor" stroke="none"></polygon></svg>
+          <span>YouTube &amp; Video</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="library" role="tab" aria-selected="false" aria-controls="panel-library">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
+          <span>Kho nhạc</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="cookies" role="tab" aria-selected="false" aria-controls="panel-cookies">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a10 10 0 1 0 10 10 4 4 0 0 1-5-5 4 4 0 0 1-5-5"></path><circle cx="8.5" cy="10.5" r="1" fill="currentColor"></circle><circle cx="10" cy="15.5" r="1" fill="currentColor"></circle><circle cx="15" cy="14" r="1" fill="currentColor"></circle></svg>
+          <span>YouTube Cookies</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="updates" role="tab" aria-selected="false" aria-controls="panel-updates">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg>
+          <span>Cập nhật</span>
+          <span id="nav-update-dot" class="nav-dot hidden" title="Có bản cập nhật mới"></span>
+        </button>
+        <button type="button" class="nav-item" data-tab="settings" role="tab" aria-selected="false" aria-controls="panel-settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"></path></svg>
+          <span>Cài đặt &amp; Bảo mật</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div id="sse-mini-status" class="status-pill status-pill--muted">
+          <span class="status-dot"></span>
+          <span class="status-label">Log: đang chờ</span>
+        </div>
+        <button id="logout-btn" type="button" class="btn btn--ghost btn--block">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path><polyline points="16 17 21 12 16 7"></polyline><line x1="21" y1="12" x2="9" y2="12"></line></svg>
+          <span>Đăng xuất</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Mobile Header & Nav -->
+    <header class="mobile-header">
+      <div class="mobile-header-top">
+        <div class="sidebar-brand">
+          <div class="brand-logo brand-logo--sm" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V6l11-2v12"></path><circle cx="6.5" cy="18" r="2.5"></circle><circle cx="17.5" cy="16" r="2.5"></circle></svg>
+          </div>
+          <div class="sidebar-brand-text">
+            <div id="mobile-app-name" class="brand-title">TechshareVN</div>
+            <div class="brand-sub">Music Server for AI</div>
+          </div>
+        </div>
+        <button id="mobile-logout-btn" type="button" class="btn btn--ghost btn--sm" aria-label="Đăng xuất">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path><polyline points="16 17 21 12 16 7"></polyline><line x1="21" y1="12" x2="9" y2="12"></line></svg>
+          <span>Thoát</span>
+        </button>
+      </div>
+      <nav class="mobile-nav" aria-label="Điều hướng di động">
+        <button type="button" class="nav-pill active" data-tab="overview">Tổng quan</button>
+        <button type="button" class="nav-pill" data-tab="youtube">YouTube &amp; Video</button>
+        <button type="button" class="nav-pill" data-tab="library">Kho nhạc</button>
+        <button type="button" class="nav-pill" data-tab="cookies">Cookies</button>
+        <button type="button" class="nav-pill" data-tab="updates">Cập nhật</button>
+        <button type="button" class="nav-pill" data-tab="settings">Cài đặt</button>
+      </nav>
+    </header>
+
+    <!-- Main Workspace -->
+    <main class="main-content">
+      <!-- TAB 1: TỔNG QUAN -->
+      <section id="panel-overview" class="tab-panel active" role="tabpanel" aria-labelledby="tab-title-overview">
+        <div class="page-header">
+          <div>
+            <h1 id="tab-title-overview" class="page-title">Tổng quan hệ thống</h1>
+            <p class="page-subtitle">Theo dõi trạng thái máy chủ, tài nguyên, kết nối loa/robot AI và nhật ký trực tiếp.</p>
+          </div>
+          <div class="header-actions">
+            <button id="btn-refresh-dashboard" type="button" class="btn btn--secondary">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg>
+              <span>Làm mới</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">Phiên bản App</div>
+            <div id="kpi-app-version" class="kpi-value">--</div>
+            <div id="kpi-app-meta" class="kpi-meta">--</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Phiên bản yt-dlp</div>
+            <div id="kpi-ytdlp-version" class="kpi-value">--</div>
+            <div id="kpi-ytdlp-meta" class="kpi-meta">Trích xuất YouTube</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">ffmpeg &amp; deno</div>
+            <div id="kpi-deps-status" class="kpi-value kpi-value--row">--</div>
+            <div id="kpi-deps-meta" class="kpi-meta">Xử lý luồng &amp; JS runtime</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">cookies.txt</div>
+            <div id="kpi-cookies-status" class="kpi-value">--</div>
+            <div id="kpi-cookies-meta" class="kpi-meta">Xác thực YouTube</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">RAM sử dụng</div>
+            <div id="kpi-ram" class="kpi-value">--</div>
+            <div id="kpi-ram-meta" class="kpi-meta">Uptime: --</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Luồng đang phát</div>
+            <div id="kpi-streams" class="kpi-value">--</div>
+            <div class="kpi-meta">Đang hoạt động / Tối đa</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Tổng kho nhạc</div>
+            <div id="kpi-music-count" class="kpi-value">--</div>
+            <div id="kpi-music-bytes" class="kpi-meta">Dung lượng: --</div>
+          </div>
+        </div>
+
+        <!-- Connection Card -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Kết nối Loa / Robot AI</h2>
+              <p class="card-desc">Sao chép địa chỉ API bên dưới để cấu hình vào thiết bị Loa R1, Xiaozhi hoặc client AI.</p>
+            </div>
+            <span id="conn-lan-badge" class="badge badge--neutral">--</span>
+          </div>
+          <div class="conn-grid">
+            <div class="conn-box">
+              <label class="conn-label" for="conn-lan-url">URL nhập vào loa/robot (Mạng LAN)</label>
+              <div class="copy-row">
+                <input id="conn-lan-url" type="text" class="input mono" readonly value="--">
+                <button type="button" class="btn btn--secondary" data-copy-target="conn-lan-url">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                  <span>Sao chép</span>
+                </button>
+              </div>
+              <p class="field-hint">Dùng khi loa/robot và máy chủ ở cùng mạng nội bộ (Wi-Fi/LAN).</p>
+            </div>
+
+            <div class="conn-box">
+              <label class="conn-label" for="conn-ext-url">URL qua Internet (Có mã bảo vệ)</label>
+              <div class="copy-row">
+                <input id="conn-ext-url" type="text" class="input mono" readonly value="--">
+                <button type="button" class="btn btn--primary" data-copy-target="conn-ext-url">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                  <span>Sao chép</span>
+                </button>
+              </div>
+              <p class="field-hint text-warning">Lưu ý: Giữ bí mật mã bảo vệ (<code>bridge_key</code>). Không chia sẻ công khai đường dẫn này.</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Logs Console -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-header-inline">
+              <h2 class="card-title">Nhật ký trực tiếp (Live SSE)</h2>
+              <span id="log-sse-badge" class="badge badge--neutral">Đang kết nối...</span>
+            </div>
+            <div class="toolbar">
+              <label class="switch-inline" for="log-autoscroll">
+                <input id="log-autoscroll" type="checkbox" checked>
+                <span>Tự cuộn xuống</span>
+              </label>
+              <button id="btn-clear-logs" type="button" class="btn btn--ghost btn--sm">Xóa nhật ký</button>
+            </div>
+          </div>
+          <div id="log-console" class="log-console" role="log" aria-live="off" aria-label="Nhật ký máy chủ">
+            <div class="log-empty">Đang chờ dữ liệu nhật ký từ máy chủ...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: YOUTUBE & VIDEO -->
+      <section id="panel-youtube" class="tab-panel" role="tabpanel" aria-labelledby="tab-title-youtube">
+        <div class="page-header">
+          <div>
+            <h1 id="tab-title-youtube" class="page-title">YouTube &amp; Video Player</h1>
+            <p class="page-subtitle">Tìm kiếm YouTube, xem video MP4 chuyển mã, nghe audio MP3 hoặc phát trực tiếp đài Radio.</p>
+          </div>
+        </div>
+
+        <!-- Search Bar -->
+        <div class="card">
+          <form id="yt-search-form" class="search-bar" role="search">
+            <div class="search-input-wrap">
+              <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+              <input id="yt-search-input" type="search" class="input" placeholder="Tìm bài hát, ca sĩ, video YouTube..." autocomplete="off">
+            </div>
+            <button id="yt-search-btn" type="submit" class="btn btn--primary">
+              <span>Tìm kiếm</span>
+            </button>
+          </form>
+        </div>
+
+        <!-- Featured Media Player -->
+        <div id="media-player-card" class="card player-card hidden">
+          <div class="player-top">
+            <div class="player-meta">
+              <div class="player-badges">
+                <span id="player-source-badge" class="badge badge--accent">YouTube</span>
+                <span id="player-live-badge" class="badge badge--danger hidden">LIVE</span>
+                <span id="player-duration-badge" class="badge badge--neutral hidden"></span>
+              </div>
+              <h2 id="player-title" class="player-title">--</h2>
+              <p id="player-channel" class="player-channel">--</p>
+            </div>
+            <button id="player-close-btn" type="button" class="btn btn--danger-soft btn--sm" title="Dừng phát và giải phóng tiến trình ffmpeg">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+              <span>Đóng / Dừng phát</span>
+            </button>
+          </div>
+
+          <div class="player-controls-bar">
+            <div id="player-mode-group" class="segmented" role="group" aria-label="Chế độ phát">
+              <button type="button" class="seg-btn active" data-player-mode="video">🎬 Xem Video</button>
+              <button type="button" class="seg-btn" data-player-mode="audio">🎧 Nghe Audio</button>
+              <button type="button" class="seg-btn" data-player-mode="embed">🌐 YouTube Embed</button>
+            </div>
+
+            <div id="player-quality-wrap" class="quality-wrap">
+              <label for="player-quality" class="muted">Chất lượng:</label>
+              <select id="player-quality" class="select select--sm">
+                <option value="360">360p (Tiết kiệm)</option>
+                <option value="480" selected>480p (Cân bằng)</option>
+                <option value="720">720p (Sắc nét)</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="player-stage" class="player-stage">
+            <div id="player-video-wrap" class="media-wrap hidden">
+              <video id="player-video" controls playsinline preload="none"></video>
+            </div>
+            <div id="player-audio-wrap" class="media-wrap media-wrap--audio hidden">
+              <div class="audio-visualizer-bar" aria-hidden="true">
+                <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+              </div>
+              <audio id="player-audio" controls preload="none"></audio>
+              <p id="player-audio-hint" class="muted small">Đang phát luồng âm thanh MP3 qua máy chủ.</p>
+            </div>
+            <div id="player-embed-wrap" class="media-wrap media-wrap--embed hidden">
+              <div id="player-embed-slot" class="embed-slot"></div>
+              <p class="muted small">Chế độ Embed phát trực tiếp từ YouTube, giúp tiết kiệm băng thông VPS/NAS.</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Search Results -->
+        <div class="card">
+          <div class="card-header">
+            <h2 id="yt-results-heading" class="card-title">Kết quả tìm kiếm YouTube</h2>
+            <span id="yt-results-count" class="muted small"></span>
+          </div>
+          <div id="yt-results-grid" class="media-grid">
+            <div class="empty-state">
+              <p>Nhập từ khóa phía trên để tìm kiếm video hoặc bài hát từ YouTube.</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Related Items -->
+        <div id="yt-related-card" class="card hidden">
+          <div class="card-header">
+            <h2 class="card-title">Bài gợi ý tiếp theo</h2>
+            <span id="yt-related-count" class="muted small"></span>
+          </div>
+          <div id="yt-related-grid" class="media-grid"></div>
+        </div>
+
+        <!-- Radio Section -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Radio trực tuyến</h2>
+              <p class="card-desc">Chọn đài để nghe ngay qua thanh Audio. Có thể thêm đài tùy chỉnh trong mục Cài đặt.</p>
+            </div>
+            <form id="radio-filter-form" class="radio-filter">
+              <input id="radio-filter-input" type="search" class="input input--sm" placeholder="Lọc đài Radio...">
+              <button type="submit" class="btn btn--secondary btn--sm">Tải lại</button>
+            </form>
+          </div>
+          <div id="radio-list" class="radio-grid">
+            <div class="empty-state"><p>Đang tải danh sách đài Radio...</p></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: KHO NHẠC -->
+      <section id="panel-library" class="tab-panel" role="tabpanel" aria-labelledby="tab-title-library">
+        <div class="page-header">
+          <div>
+            <h1 id="tab-title-library" class="page-title">Kho nhạc nội bộ</h1>
+            <p class="page-subtitle">Quản lý các tệp âm thanh lưu trực tiếp trên máy chủ để phát ngoại tuyến siêu nhanh.</p>
+          </div>
+          <div class="header-actions">
+            <div class="summary-chip">
+              <strong id="lib-total-count">0</strong> bài &middot; <strong id="lib-total-bytes">0 B</strong>
+            </div>
+          </div>
+        </div>
+
+        <!-- Upload Zone -->
+        <div class="card">
+          <div id="upload-dropzone" class="dropzone" role="button" tabindex="0" aria-label="Kéo thả hoặc bấm để tải tệp nhạc lên">
+            <input id="upload-file-input" type="file" multiple accept=".mp3,.m4a,.flac,.wav,.ogg,.opus,.aac" class="sr-only">
+            <div class="dropzone-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
+            </div>
+            <div class="dropzone-title">Kéo thả tệp nhạc vào đây hoặc bấm để chọn nhiều tệp</div>
+            <div class="dropzone-sub">Hỗ trợ: <code>.mp3</code>, <code>.m4a</code>, <code>.flac</code>, <code>.wav</code>, <code>.ogg</code>, <code>.opus</code>, <code>.aac</code></div>
+          </div>
+
+          <div id="upload-progress-wrap" class="upload-progress hidden">
+            <div class="upload-progress-meta">
+              <span id="upload-progress-label">Đang tải lên...</span>
+              <span id="upload-progress-pct" class="mono">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="upload-progress-bar" class="progress-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div id="upload-result-box" class="upload-result hidden"></div>
+        </div>
+
+        <!-- Inline Preview Bar -->
+        <div id="lib-preview-bar" class="card preview-bar hidden">
+          <div class="preview-info">
+            <span class="badge badge--accent">Đang nghe thử</span>
+            <strong id="lib-preview-title" class="truncate">--</strong>
+          </div>
+          <audio id="lib-preview-audio" controls preload="none"></audio>
+          <button id="lib-preview-close" type="button" class="btn btn--ghost btn--sm" aria-label="Đóng trình nghe thử">Đóng</button>
+        </div>
+
+        <!-- Library Table -->
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Danh sách bài hát</h2>
+            <form id="lib-search-form" class="toolbar">
+              <input id="lib-search-input" type="search" class="input input--sm" placeholder="Tìm theo tên bài, ca sĩ...">
+              <button type="submit" class="btn btn--secondary btn--sm">Tìm</button>
+              <button id="lib-refresh-btn" type="button" class="btn btn--ghost btn--sm">Tải lại</button>
+            </form>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Tên bài hát</th>
+                  <th>Ca sĩ</th>
+                  <th class="col-num">Dung lượng</th>
+                  <th>Cập nhật</th>
+                  <th class="col-actions">Thao tác</th>
+                </tr>
+              </thead>
+              <tbody id="lib-table-body">
+                <tr><td colspan="5" class="table-empty">Đang tải danh sách nhạc...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: YOUTUBE COOKIES -->
+      <section id="panel-cookies" class="tab-panel" role="tabpanel" aria-labelledby="tab-title-cookies">
+        <div class="page-header">
+          <div>
+            <h1 id="tab-title-cookies" class="page-title">YouTube Cookies</h1>
+            <p class="page-subtitle">Nạp <code>cookies.txt</code> định dạng Netscape để tránh bị YouTube chặn bot khi phát từ VPS/NAS.</p>
+          </div>
+        </div>
+
+        <!-- Status Banner -->
+        <div id="cookies-status-banner" class="status-banner status-banner--muted">
+          <div class="status-banner-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a10 10 0 1 0 10 10 4 4 0 0 1-5-5 4 4 0 0 1-5-5"></path></svg>
+          </div>
+          <div class="status-banner-body">
+            <div id="cookies-status-title" class="status-banner-title">Đang kiểm tra trạng thái cookies...</div>
+            <div id="cookies-status-meta" class="status-banner-meta">--</div>
+          </div>
+          <div class="status-banner-actions">
+            <button id="btn-test-cookies" type="button" class="btn btn--secondary">
+              <span>Test YouTube</span>
+            </button>
+            <button id="btn-delete-cookies" type="button" class="btn btn--danger-soft" disabled>
+              <span>Xóa Cookies</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="cookies-test-result" class="alert hidden" role="status"></div>
+
+        <div class="two-col-grid">
+          <!-- Upload / Paste Card -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Cập nhật cookies.txt</h2>
+                <p class="card-desc">Chọn tệp <code>.txt</code> hoặc dán trực tiếp nội dung Netscape. Máy chủ không bao giờ trả lại nội dung cookie thô.</p>
+              </div>
+            </div>
+
+            <form id="cookies-form" novalidate>
+              <div class="field">
+                <label for="cookies-file">Tải lên tệp cookies.txt</label>
+                <input id="cookies-file" type="file" accept=".txt,text/plain" class="input input--file">
+              </div>
+
+              <div class="or-divider"><span>HOẶC DÁN NỘI DUNG</span></div>
+
+              <div class="field">
+                <label for="cookies-textarea">Nội dung Netscape cookies.txt</label>
+                <textarea id="cookies-textarea" class="textarea mono" rows="8" placeholder="# Netscape HTTP Cookie File&#10;.youtube.com&#9;TRUE&#9;/&#9;TRUE&#9;..."></textarea>
+                <p class="field-hint">Ô nhập sẽ tự động được xóa trắng sau khi lưu thành công để bảo mật.</p>
+              </div>
+
+              <button id="btn-save-cookies" type="submit" class="btn btn--primary">
+                <span>Lưu Cookies</span>
+              </button>
+            </form>
+          </div>
+
+          <!-- Guide Card -->
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Hướng dẫn xuất cookies.txt an toàn</h2>
+            </div>
+            <ol class="guide-list">
+              <li>
+                <strong>Dùng tài khoản phụ:</strong> Không nên dùng tài khoản Google chính. Hãy tạo một tài khoản phụ chỉ để nghe nhạc trên máy chủ.
+              </li>
+              <li>
+                <strong>Mở cửa sổ ẩn danh (Incognito):</strong> Đăng nhập tài khoản phụ trong tab ẩn danh, truy cập <code>https://www.youtube.com/robots.txt</code>.
+              </li>
+              <li>
+                <strong>Xuất định dạng Netscape:</strong> Dùng tiện ích mở rộng uy tín (như <em>Get cookies.txt LOCALLY</em>) ở tab ẩn danh đó để xuất tệp <code>cookies.txt</code> định dạng Netscape.
+              </li>
+              <li>
+                <strong>Đóng tab ẩn danh ngay:</strong> Đừng bấm nút Đăng xuất trong tab đó (sẽ làm cookie hết hạn); chỉ cần đóng toàn bộ cửa sổ ẩn danh.
+              </li>
+              <li>
+                <strong>Bảo mật tuyệt đối:</strong> Tải tệp lên biểu mẫu bên cạnh và xóa tệp trên máy cá nhân. Không gửi <code>cookies.txt</code> cho bất kỳ ai.
+              </li>
+            </ol>
+            <div class="alert alert--warning mt-16">
+              Nếu nút <strong>Test YouTube</strong> báo lỗi hết hạn hoặc bị chặn, hãy xuất lại cookies mới theo các bước trên.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: CẬP NHẬT -->
+      <section id="panel-updates" class="tab-panel" role="tabpanel" aria-labelledby="tab-title-updates">
+        <div class="page-header">
+          <div>
+            <h1 id="tab-title-updates" class="page-title">Cập nhật hệ thống</h1>
+            <p class="page-subtitle">Kiểm tra và nâng cấp <code>yt-dlp</code> cùng mã nguồn máy chủ từ GitHub Releases.</p>
+          </div>
+          <div class="header-actions">
+            <span id="updates-last-check" class="muted small">Lần kiểm tra cuối: --</span>
+          </div>
+        </div>
+
+        <div id="updates-busy-banner" class="alert alert--info hidden" role="status">
+          Hệ thống đang thực hiện cập nhật, vui lòng chờ trong giây lát...
+        </div>
+
+        <div class="two-col-grid">
+          <!-- yt-dlp Card -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Công cụ yt-dlp</h2>
+                <p class="card-desc">Bộ giải mã liên kết YouTube — nên giữ luôn mới nhất để tránh lỗi phát.</p>
+              </div>
+              <span id="ytdlp-update-badge" class="badge badge--neutral">--</span>
+            </div>
+
+            <div class="version-compare">
+              <div class="version-box">
+                <span class="version-label">Đang cài đặt</span>
+                <strong id="upd-ytdlp-current" class="mono">--</strong>
+              </div>
+              <div class="version-arrow" aria-hidden="true">→</div>
+              <div class="version-box">
+                <span class="version-label">Mới nhất</span>
+                <strong id="upd-ytdlp-latest" class="mono">--</strong>
+              </div>
+            </div>
+
+            <div id="ytdlp-update-result" class="alert hidden mt-12" role="status"></div>
+
+            <div class="btn-row mt-16">
+              <button id="btn-check-ytdlp" type="button" class="btn btn--secondary">Kiểm tra</button>
+              <button id="btn-update-ytdlp" type="button" class="btn btn--primary">Cập nhật yt-dlp ngay</button>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="auto-update-box">
+              <div class="toggle-row">
+                <div>
+                  <div class="toggle-title">Tự cập nhật hằng ngày</div>
+                  <div class="field-hint">Tự kiểm tra và nâng cấp <code>yt-dlp</code> theo lịch cố định mỗi ngày.</div>
+                </div>
+                <label class="toggle-switch">
+                  <input id="upd-auto-ytdlp" type="checkbox">
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+
+              <div class="inline-field mt-12">
+                <label for="upd-auto-hour">Giờ thực hiện hằng ngày:</label>
+                <select id="upd-auto-hour" class="select select--sm"></select>
+                <button id="btn-save-auto-ytdlp" type="button" class="btn btn--secondary btn--sm">Lưu lịch</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- App Source Card -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Mã nguồn App</h2>
+                <p class="card-desc">Repo: <span id="upd-github-repo" class="mono">--</span></p>
+              </div>
+              <span id="app-update-badge" class="badge badge--neutral">--</span>
+            </div>
+
+            <div class="version-compare">
+              <div class="version-box">
+                <span class="version-label">Đang chạy</span>
+                <strong id="upd-app-current" class="mono">--</strong>
+              </div>
+              <div class="version-arrow" aria-hidden="true">→</div>
+              <div class="version-box">
+                <span class="version-label">Bản phát hành mới</span>
+                <strong id="upd-app-latest" class="mono">--</strong>
+              </div>
+            </div>
+
+            <div id="upd-release-notes-wrap" class="release-notes-wrap hidden mt-16">
+              <div class="release-notes-header">
+                <span class="field-label">Ghi chú phát hành</span>
+                <a id="upd-release-link" href="#" target="_blank" rel="noopener noreferrer" class="link hidden">Xem trên GitHub ↗</a>
+              </div>
+              <pre id="upd-release-notes" class="release-notes"></pre>
+            </div>
+
+            <div id="app-update-result" class="alert hidden mt-12" role="status"></div>
+
+            <div class="btn-row mt-16">
+              <button id="btn-check-app" type="button" class="btn btn--secondary">Kiểm tra</button>
+              <button id="btn-update-app" type="button" class="btn btn--primary" disabled>Cập nhật App ngay</button>
+              <button id="btn-rollback-app" type="button" class="btn btn--warning-soft" disabled>Khôi phục bản trước (Rollback)</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: CÀI ĐẶT & BẢO MẬT -->
+      <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-title-settings">
+        <div class="page-header">
+          <div>
+            <h1 id="tab-title-settings" class="page-title">Cài đặt &amp; Bảo mật</h1>
+            <p class="page-subtitle">Cấu hình mật khẩu quản trị, khóa bảo vệ API, giới hạn luồng phát và danh sách đài Radio.</p>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <!-- Admin Password -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Đổi mật khẩu quản trị</h2>
+                <p class="card-desc">Bảo vệ bảng điều khiển này khỏi truy cập trái phép.</p>
+              </div>
+            </div>
+            <form id="password-form" novalidate>
+              <div class="field">
+                <label for="pw-current">Mật khẩu hiện tại</label>
+                <div class="input-group">
+                  <input id="pw-current" type="password" class="input" required autocomplete="current-password">
+                  <button type="button" class="input-addon-btn" data-toggle-password="pw-current" aria-label="Hiện/ẩn mật khẩu">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="pw-new">Mật khẩu mới</label>
+                <div class="input-group">
+                  <input id="pw-new" type="password" class="input" required autocomplete="new-password" placeholder="Tối thiểu 6 ký tự">
+                  <button type="button" class="input-addon-btn" data-toggle-password="pw-new" aria-label="Hiện/ẩn mật khẩu">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="pw-confirm">Xác nhận mật khẩu mới</label>
+                <input id="pw-confirm" type="password" class="input" required autocomplete="new-password">
+              </div>
+              <button type="submit" class="btn btn--primary">Đổi mật khẩu</button>
+            </form>
+          </div>
+
+          <!-- Bridge Key -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Mã bảo vệ (bridge_key)</h2>
+                <p class="card-desc">Dùng để xác thực các yêu cầu từ Internet vào API phát nhạc của loa/robot.</p>
+              </div>
+            </div>
+            <div class="field">
+              <label for="set-bridge-key">Khóa API hiện tại</label>
+              <div class="copy-row">
+                <div class="input-group flex-1">
+                  <input id="set-bridge-key" type="password" class="input mono" readonly value="">
+                  <button type="button" class="input-addon-btn" data-toggle-password="set-bridge-key" aria-label="Hiện/ẩn bridge_key">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                  </button>
+                </div>
+                <button type="button" class="btn btn--secondary" data-copy-target="set-bridge-key">Sao chép</button>
+              </div>
+            </div>
+            <p class="field-hint">Khi tạo lại mã mới, tất cả loa/robot đang dùng URL cũ qua Internet sẽ cần cập nhật lại đường dẫn mới.</p>
+            <button id="btn-rotate-key" type="button" class="btn btn--warning-soft mt-16">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg>
+              <span>Tạo lại mã mới</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- General Server Settings -->
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Cấu hình máy chủ</h2>
+          </div>
+          <form id="settings-form" novalidate>
+            <div class="toggle-row mb-16">
+              <div>
+                <div class="toggle-title">Yêu cầu bridge_key ngay cả trong mạng LAN</div>
+                <div class="field-hint">Bật nếu bạn muốn tăng cường bảo mật cho cả các kết nối nội bộ (<code>require_key_on_lan</code>).</div>
+              </div>
+              <label class="toggle-switch">
+                <input id="set-require-key-lan" type="checkbox">
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+
+            <div class="two-col-grid">
+              <div class="field">
+                <label for="set-max-streams">Số luồng phát đồng thời tối đa (1–32)</label>
+                <input id="set-max-streams" type="number" class="input" min="1" max="32" step="1" required>
+                <p class="field-hint">Giới hạn số tiến trình ffmpeg/stream chạy cùng lúc để bảo vệ CPU/RAM.</p>
+              </div>
+              <div class="field">
+                <label for="set-github-repo">GitHub Repository (owner/repo)</label>
+                <input id="set-github-repo" type="text" class="input mono" placeholder="owner/repo">
+                <p class="field-hint">Dùng để kiểm tra bản cập nhật mới trong mục Cập nhật.</p>
+              </div>
+            </div>
+
+            <button type="submit" class="btn btn--primary mt-12">Lưu cấu hình</button>
+          </form>
+        </div>
+
+        <!-- Custom Radios -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Đài Radio tùy chỉnh</h2>
+              <p class="card-desc">Quản lý danh sách đài Radio bổ sung xuất hiện trong mục YouTube &amp; Radio và API <code>/radio</code>.</p>
+            </div>
+            <button id="btn-add-radio" type="button" class="btn btn--secondary btn--sm">+ Thêm đài</button>
+          </div>
+
+          <div id="custom-radios-list" class="radio-editor-list"></div>
+
+          <div class="btn-row mt-16">
+            <button id="btn-save-radios" type="button" class="btn btn--primary">Lưu danh sách Radio</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Accessible Confirm Modal -->
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+    <div class="modal-card">
+      <h3 id="confirm-modal-title" class="modal-title">Xác nhận thao tác</h3>
+      <p id="confirm-modal-message" class="modal-message"></p>
+      <div class="modal-actions">
+        <button id="confirm-modal-cancel" type="button" class="btn btn--ghost">Hủy</button>
+        <button id="confirm-modal-ok" type="button" class="btn btn--danger">Xác nhận</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rename Modal -->
+  <div id="rename-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="rename-modal-title">
+    <form id="rename-modal-form" class="modal-card" novalidate>
+      <h3 id="rename-modal-title" class="modal-title">Đổi tên bài hát</h3>
+      <div class="field mt-12">
+        <label for="rename-input">Tên mới</label>
+        <input id="rename-input" type="text" class="input" required maxlength="200">
+        <p class="field-hint">Không cần nhập đuôi mở rộng nếu muốn giữ định dạng gốc (tùy backend xử lý).</p>
+      </div>
+      <div class="modal-actions">
+        <button id="rename-modal-cancel" type="button" class="btn btn--ghost">Hủy</button>
+        <button type="submit" class="btn btn--primary">Lưu tên mới</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Restart Overlay Modal -->
+  <div id="restart-overlay" class="modal-backdrop hidden" role="alertdialog" aria-modal="true" aria-labelledby="restart-overlay-title">
+    <div class="modal-card modal-card--center">
+      <div class="spinner spinner--lg" aria-hidden="true"></div>
+      <h3 id="restart-overlay-title" class="modal-title mt-12">Đang khởi động lại máy chủ...</h3>
+      <p id="restart-overlay-msg" class="modal-message">Hệ thống đang áp dụng phiên bản mới. Trang sẽ tự động tải lại khi sẵn sàng.</p>
+      <div id="restart-overlay-status" class="muted small mono mt-12">Đang kiểm tra /health...</div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="/admin/assets/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,28 @@
+# Runtime data & media library
+data/
+music/
+
+# Secrets & environment files
+*.env
+.env
+.env.*
+cookies.txt
+bridge_key.txt
+
+# Build artifacts & binaries
+bin/
+dist/
+*.exe
+music-server
+music-server-*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Python cache
+__pycache__/
+*.py[cod]
+.venv/

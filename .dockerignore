@@ -1,0 +1,35 @@
+# Version control & CI
+.git
+.github
+.gitignore
+
+# Documentation & compose files
+*.md
+UNLICENSE
+Dockerfile
+docker-compose*.yml
+
+# Runtime data, media library & secrets (never bake into image)
+data/
+music/
+*.env
+.env
+.env.*
+cookies.txt
+bridge_key.txt
+
+# Build artifacts & binaries
+bin/
+dist/
+*.exe
+music-server
+music-server-*
+
+# OS, editor & cache files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+__pycache__/
+*.py[cod]
+.venv/

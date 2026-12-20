@@ -1,0 +1,2132 @@
+/* TechshareVN - Music Server for AI
+ * Self-contained vanilla ES2020+ Web Admin UI & Media Player
+ */
+(() => {
+  'use strict';
+
+  const MAX_LOG_LINES = 500;
+  const DASHBOARD_REFRESH_MS = 15000;
+  const HEALTH_POLL_INTERVAL_MS = 2000;
+  const HEALTH_POLL_MAX_ATTEMPTS = 60;
+
+  const state = {
+    configured: false,
+    authenticated: false,
+    appName: 'TechshareVN',
+    version: '',
+    activeTab: 'overview',
+    dashboardTimer: null,
+    eventSource: null,
+    sseRetryCount: 0,
+    logCount: 0,
+    // Media player
+    currentMedia: null, // { type: 'youtube'|'radio', id, title, channel, duration, live, url, source }
+    playerMode: 'video', // 'video' | 'audio' | 'embed'
+    playerQuality: '480',
+    lastSearchQuery: '',
+    ytResults: [],
+    ytRelated: [],
+    radioItems: [],
+    radioLoaded: false,
+    // Library
+    musicItems: [],
+    musicLoaded: false,
+    musicQuery: '',
+    // Cookies
+    cookiesLoaded: false,
+    // Updates
+    updatesLoaded: false,
+    currentAppVersion: '',
+    // Settings
+    settingsLoaded: false,
+    customRadios: [],
+    // Modals
+    confirmResolve: null,
+    renameTargetId: null,
+  };
+
+  /* -------------------------------------------------------------------------- */
+  /* Utilities & Security Helpers                                               */
+  /* -------------------------------------------------------------------------- */
+
+  const $ = (id) => document.getElementById(id);
+
+  function escapeHtml(value) {
+    if (value === null || value === undefined) return '';
+    return String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function safeUrl(raw, allowRelative = true) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    if (allowRelative && trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+      return trimmed;
+    }
+    try {
+      const parsed = new URL(trimmed, window.location.origin);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.href;
+      }
+    } catch {
+      return '';
+    }
+    return '';
+  }
+
+  function isValidYouTubeId(id) {
+    return typeof id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(id.trim());
+  }
+
+  function formatBytes(bytes) {
+    const num = Number(bytes);
+    if (!Number.isFinite(num) || num <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let idx = 0;
+    let val = num;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx++;
+    }
+    const decimals = idx === 0 ? 0 : val >= 100 ? 0 : val >= 10 ? 1 : 2;
+    return `${val.toFixed(decimals)} ${units[idx]}`;
+  }
+
+  function formatUptime(seconds) {
+    const s = Math.max(0, Math.floor(Number(seconds) || 0));
+    const days = Math.floor(s / 86400);
+    const hours = Math.floor((s % 86400) / 3600);
+    const mins = Math.floor((s % 3600) / 60);
+    const secs = s % 60;
+    if (days > 0) return `${days}n ${hours}g ${mins}p`;
+    if (hours > 0) return `${hours}g ${mins}p ${secs}s`;
+    if (mins > 0) return `${mins}p ${secs}s`;
+    return `${secs}s`;
+  }
+
+  function formatDuration(value) {
+    if (value === null || value === undefined || value === '') return '';
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed) return '';
+      if (trimmed.includes(':')) return trimmed;
+      const asNum = Number(trimmed);
+      if (!Number.isFinite(asNum)) return trimmed;
+      value = asNum;
+    }
+    const total = Math.max(0, Math.floor(Number(value) || 0));
+    if (total === 0) return '';
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad = (n) => String(n).padStart(2, '0');
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  }
+
+  function formatDateTime(value) {
+    if (!value) return '--';
+    let date;
+    if (typeof value === 'number') {
+      // Handle seconds vs milliseconds
+      date = new Date(value < 1e12 ? value * 1000 : value);
+    } else if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed) return '--';
+      if (/^\d+$/.test(trimmed)) {
+        const num = Number(trimmed);
+        date = new Date(num < 1e12 ? num * 1000 : num);
+      } else {
+        date = new Date(trimmed);
+      }
+    } else {
+      return '--';
+    }
+    if (Number.isNaN(date.getTime())) return String(value);
+    try {
+      return date.toLocaleString('vi-VN', {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch {
+      return date.toISOString();
+    }
+  }
+
+  function formatTimeOnly(value) {
+    if (!value) {
+      return new Date().toLocaleTimeString('vi-VN', { hour12: false });
+    }
+    const date = typeof value === 'number'
+      ? new Date(value < 1e12 ? value * 1000 : value)
+      : new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    try {
+      return date.toLocaleTimeString('vi-VN', { hour12: false });
+    } catch {
+      return String(value);
+    }
+  }
+
+  function showToast(message, type = 'info', durationMs = 3800) {
+    const container = $('toast-container');
+    if (!container) return;
+    const toast = document.createElement('div');
+    toast.className = `toast toast--${type}`;
+
+    const msgEl = document.createElement('div');
+    msgEl.className = 'toast-msg';
+    msgEl.textContent = String(message || '');
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'toast-close';
+    closeBtn.setAttribute('aria-label', 'Đóng thông báo');
+    closeBtn.textContent = '×';
+
+    const remove = () => {
+      if (toast.parentNode) toast.parentNode.removeChild(toast);
+    };
+    closeBtn.addEventListener('click', remove);
+
+    toast.appendChild(msgEl);
+    toast.appendChild(closeBtn);
+    container.appendChild(toast);
+
+    if (durationMs > 0) {
+      window.setTimeout(remove, durationMs);
+    }
+  }
+
+  function setAlert(el, message, type = 'info') {
+    if (!el) return;
+    if (!message) {
+      el.className = 'alert hidden';
+      el.textContent = '';
+      return;
+    }
+    el.className = `alert alert--${type}`;
+    el.textContent = String(message);
+  }
+
+  function setButtonLoading(btn, isLoading, loadingText) {
+    if (!btn) return;
+    if (isLoading) {
+      if (!btn.dataset.origHtml) {
+        btn.dataset.origHtml = btn.innerHTML;
+      }
+      btn.disabled = true;
+      btn.innerHTML = `<span class="spinner spinner--sm" aria-hidden="true"></span><span>${escapeHtml(loadingText || 'Đang xử lý...')}</span>`;
+    } else {
+      btn.disabled = false;
+      if (btn.dataset.origHtml) {
+        btn.innerHTML = btn.dataset.origHtml;
+        delete btn.dataset.origHtml;
+      }
+    }
+  }
+
+  async function copyToClipboard(text) {
+    if (!text) return false;
+    if (navigator.clipboard && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fallback below
+      }
+    }
+    // Fallback for HTTP LAN access
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch {
+      ok = false;
+    }
+    document.body.removeChild(ta);
+    return ok;
+  }
+
+  /* -------------------------------------------------------------------------- */
+  /* Modals                                                                     */
+  /* -------------------------------------------------------------------------- */
+
+  function confirmDialog({ title = 'Xác nhận thao tác', message = '', okText = 'Xác nhận', okClass = 'btn--danger' }) {
+    return new Promise((resolve) => {
+      const modal = $('confirm-modal');
+      const titleEl = $('confirm-modal-title');
+      const msgEl = $('confirm-modal-message');
+      const okBtn = $('confirm-modal-ok');
+      const cancelBtn = $('confirm-modal-cancel');
+
+      titleEl.textContent = title;
+      msgEl.textContent = message;
+      okBtn.textContent = okText;
+      okBtn.className = `btn ${okClass}`;
+      modal.classList.remove('hidden');
+
+      state.confirmResolve = (val) => {
+        modal.classList.add('hidden');
+        state.confirmResolve = null;
+        resolve(val);
+      };
+
+      okBtn.focus();
+    });
+  }
+
+  function openRenameModal(id, currentName) {
+    state.renameTargetId = id;
+    const modal = $('rename-modal');
+    const input = $('rename-input');
+    input.value = currentName || '';
+    modal.classList.remove('hidden');
+    window.setTimeout(() => {
+      input.focus();
+      input.select();
+    }, 30);
+  }
+
+  function closeRenameModal() {
+    $('rename-modal').classList.add('hidden');
+    state.renameTargetId = null;
+  }
+
+  function bindModals() {
+    $('confirm-modal-ok').addEventListener('click', () => {
+      if (state.confirmResolve) state.confirmResolve(true);
+    });
+    $('confirm-modal-cancel').addEventListener('click', () => {
+      if (state.confirmResolve) state.confirmResolve(false);
+    });
+    $('confirm-modal').addEventListener('click', (e) => {
+      if (e.target === e.currentTarget && state.confirmResolve) {
+        state.confirmResolve(false);
+      }
+    });
+
+    $('rename-modal-cancel').addEventListener('click', closeRenameModal);
+    $('rename-modal').addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) closeRenameModal();
+    });
+    $('rename-modal-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const id = state.renameTargetId;
+      const newName = $('rename-input').value.trim();
+      if (!id || !newName) {
+        showToast('Vui lòng nhập tên bài hát hợp lệ.', 'warning');
+        return;
+      }
+      const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+      setButtonLoading(submitBtn, true, 'Đang lưu...');
+      try {
+        await apiJson('/api/admin/music/rename', {
+          method: 'POST',
+          body: { id, new_name: newName },
+        });
+        showToast('Đã đổi tên bài hát thành công.', 'success');
+        closeRenameModal();
+        loadMusicLibrary(state.musicQuery);
+      } catch (err) {
+        showToast(`Đổi tên thất bại: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(submitBtn, false);
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if (state.confirmResolve) {
+          state.confirmResolve(false);
+        } else if (!$('rename-modal').classList.contains('hidden')) {
+          closeRenameModal();
+        }
+      }
+    });
+  }
+
+  /* -------------------------------------------------------------------------- */
+  /* Fetch API Wrapper                                                          */
+  /* -------------------------------------------------------------------------- */
+
+  async function apiJson(path, options = {}) {
+    const fetchOpts = {
+      method: options.method || 'GET',
+      credentials: 'same-origin',
+      headers: { ...(options.headers || {}) },
+    };
+
+    if (options.body !== undefined) {
+      if (options.body instanceof FormData) {
+        fetchOpts.body = options.body;
+      } else {
+        fetchOpts.headers['Content-Type'] = 'application/json';
+        fetchOpts.body = JSON.stringify(options.body);
+      }
+    }
+
+    const res = await fetch(path, fetchOpts);
+
+    if (res.status === 401 && !options.ignoreAuthRedirect) {
+      handleUnauthorized();
+      throw new Error('Phiên đăng nhập đã hết hạn.');
+    }
+
+    let data = null;
+    const text = await res.text();
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { raw: text };
+      }
+    }
+
+    if (!res.ok) {
+      const msg = (data && (data.error || data.message || data.detail)) || `Lỗi HTTP ${res.status}`;
+      const err = new Error(String(msg));
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+
+    return data;
+  }
+
+  function handleUnauthorized() {
+    if (!state.authenticated && !$('auth-screen').classList.contains('hidden')) {
+      return;
+    }
+    state.authenticated = false;
+    teardownSession();
+    showAuthScreen(false, 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
+  }
+
+  function teardownSession() {
+    stopMediaPlayer();
+    stopLibraryPreview();
+    stopDashboardTimer();
+    disconnectLogSSE();
+  }
+
+  /* -------------------------------------------------------------------------- */
+  /* Auth & Boot                                                                */
+  /* -------------------------------------------------------------------------- */
+
+  function updateBranding() {
+    const name = state.appName || 'TechshareVN';
+    const ver = state.version ? (String(state.version).startsWith('v') ? state.version : `v${state.version}`) : '';
+    document.title = `${name} - Music Server for AI`;
+    $('auth-app-name').textContent = name;
+    $('auth-version').textContent = ver;
+    $('auth-version').classList.toggle('hidden', !ver);
+    $('sidebar-app-name').textContent = name;
+    $('mobile-app-name').textContent = name;
+    $('sidebar-version').textContent = ver;
+  }
+
+  function showAuthScreen(isSetup, errorMsg = '') {
+    state.configured = !isSetup;
+    $('boot-screen').classList.add('hidden');
+    $('app-shell').classList.add('hidden');
+    $('auth-screen').classList.remove('hidden');
+
+    const heading = $('auth-heading');
+    const desc = $('auth-desc');
+    const pwLabel = $('auth-password-label');
+    const pwInput = $('auth-password');
+    const confirmGroup = $('auth-confirm-group');
+    const confirmInput = $('auth-password-confirm');
+    const submitLabel = $('auth-submit-btn').querySelector('.btn-label');
+
+    pwInput.value = '';
+    confirmInput.value = '';
+
+    if (isSetup) {
+      heading.textContent = 'Thiết lập mật khẩu quản trị';
+      desc.textContent = 'Lần đầu khởi chạy! Hãy tạo mật khẩu quản trị (tối thiểu 6 ký tự) để bảo vệ máy chủ.';
+      pwLabel.textContent = 'Mật khẩu mới';
+      pwInput.placeholder = 'Tối thiểu 6 ký tự...';
+      pwInput.autocomplete = 'new-password';
+      confirmGroup.classList.remove('hidden');
+      confirmInput.required = true;
+      submitLabel.textContent = 'Tạo mật khẩu & Bắt đầu';
+    } else {
+      heading.textContent = 'Đăng nhập quản trị';
+      desc.textContent = 'Nhập mật khẩu quản trị để truy cập bảng điều khiển.';
+      pwLabel.textContent = 'Mật khẩu quản trị';
+      pwInput.placeholder = 'Nhập mật khẩu...';
+      pwInput.autocomplete = 'current-password';
+      confirmGroup.classList.add('hidden');
+      confirmInput.required = false;
+      submitLabel.textContent = 'Đăng nhập';
+    }
+
+    setAlert($('auth-error'), errorMsg, 'danger');
+    window.setTimeout(() => pwInput.focus(), 40);
+  }
+
+  function showAppShell() {
+    $('boot-screen').classList.add('hidden');
+    $('auth-screen').classList.add('hidden');
+    $('app-shell').classList.remove('hidden');
+
+    switchTab(state.activeTab || 'overview');
+    loadDashboard();
+    startDashboardTimer();
+    connectLogSSE();
+  }
+
+  async function initAuth() {
+    try {
+      const status = await apiJson('/api/admin/auth/status', { ignoreAuthRedirect: true });
+      state.configured = Boolean(status && status.configured);
+      state.authenticated = Boolean(status && status.authenticated);
+      if (status && status.app_name) state.appName = status.app_name;
+      if (status && status.version) {
+        state.version = status.version;
+        state.currentAppVersion = status.version;
+      }
+      updateBranding();
+
+      if (!state.configured) {
+        showAuthScreen(true);
+      } else if (!state.authenticated) {
+        showAuthScreen(false);
+      } else {
+        showAppShell();
+      }
+    } catch (err) {
+      $('boot-screen').classList.add('hidden');
+      showAuthScreen(false, `Không thể kết nối máy chủ: ${err.message}`);
+    }
+  }
+
+  function bindAuth() {
+    $('auth-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      setAlert($('auth-error'), '');
+      const password = $('auth-password').value;
+      const confirm = $('auth-password-confirm').value;
+      const submitBtn = $('auth-submit-btn');
+
+      if (!password) {
+        setAlert($('auth-error'), 'Vui lòng nhập mật khẩu.', 'danger');
+        return;
+      }
+
+      const isSetup = !state.configured;
+      if (isSetup) {
+        if (password.length < 6) {
+          setAlert($('auth-error'), 'Mật khẩu phải có tối thiểu 6 ký tự.', 'danger');
+          return;
+        }
+        if (password !== confirm) {
+          setAlert($('auth-error'), 'Mật khẩu xác nhận không khớp.', 'danger');
+          return;
+        }
+      }
+
+      setButtonLoading(submitBtn, true, isSetup ? 'Đang thiết lập...' : 'Đang đăng nhập...');
+      try {
+        const endpoint = isSetup ? '/api/admin/auth/setup' : '/api/admin/auth/login';
+        await apiJson(endpoint, {
+          method: 'POST',
+          body: { password },
+          ignoreAuthRedirect: true,
+        });
+        state.configured = true;
+        state.authenticated = true;
+        showToast(isSetup ? 'Thiết lập mật khẩu thành công!' : 'Đăng nhập thành công!', 'success');
+        showAppShell();
+      } catch (err) {
+        setAlert($('auth-error'), err.message || 'Thao tác thất bại.', 'danger');
+      } finally {
+        setButtonLoading(submitBtn, false);
+      }
+    });
+
+    const handleLogout = async () => {
+      try {
+        await apiJson('/api/admin/auth/logout', { method: 'POST', ignoreAuthRedirect: true });
+      } catch {
+        // Proceed with local logout regardless
+      }
+      state.authenticated = false;
+      state.musicLoaded = false;
+      state.cookiesLoaded = false;
+      state.updatesLoaded = false;
+      state.settingsLoaded = false;
+      state.radioLoaded = false;
+      teardownSession();
+      showToast('Đã đăng xuất.', 'info');
+      showAuthScreen(false);
+    };
+
+    $('logout-btn').addEventListener('click', handleLogout);
+    $('mobile-logout-btn').addEventListener('click', handleLogout);
+  }
+
+  /* -------------------------------------------------------------------------- */
+  /* Navigation                                                                 */
+  /* -------------------------------------------------------------------------- */
+
+  function switchTab(tabName) {
+    const valid = ['overview', 'youtube', 'library', 'cookies', 'updates', 'settings'];
+    if (!valid.includes(tabName)) tabName = 'overview';
+    state.activeTab = tabName;
+
+    document.querySelectorAll('.nav-item').forEach((btn) => {
+      const isActive = btn.dataset.tab === tabName;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    });
+    document.querySelectorAll('.nav-pill').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.tab === tabName);
+    });
+    document.querySelectorAll('.tab-panel').forEach((panel) => {
+      panel.classList.toggle('active', panel.id === `panel-${tabName}`);
+    });
+
+    // Lazy-load data when tab opens
+    if (tabName === 'overview') {
+      loadDashboard();
+    } else if (tabName === 'youtube') {
+      if (!state.radioLoaded) loadRadios('');
+    } else if (tabName === 'library') {
+      if (!state.musicLoaded) loadMusicLibrary(state.musicQuery);
+    } else if (tabName === 'cookies') {
+      if (!state.cookiesLoaded) loadCookiesStatus();
+    } else if (tabName === 'updates') {
+      if (!state.updatesLoaded) loadUpdatesStatus();
+    } else if (tabName === 'settings') {
+      if (!state.settingsLoaded) loadSettings();
+    }
+  }
+
+  function bindNavigation() {
+    document.querySelectorAll('[data-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    });
+
+    // Global password visibility toggle
+    document.addEventListener('click', (e) => {
+      const toggleBtn = e.target.closest('[data-toggle-password]');
+      if (toggleBtn) {
+        const target = $(toggleBtn.dataset.togglePassword);
+        if (target) {
+          target.type = target.type === 'password' ? 'text' : 'password';
+        }
+        return;
+      }
+
+      const copyBtn = e.target.closest('[data-copy-target]');
+      if (copyBtn) {
+        const target = $(copyBtn.dataset.copyTarget);
+        const val = target ? (target.value !== undefined ? target.value : target.textContent) : '';
+        if (!val || val === '--') {
+          showToast('Không có nội dung để sao chép.', 'warning');
+          return;
+        }
+        copyToClipboard(val).then((ok) => {
+          showToast(ok ? 'Đã sao chép vào bộ nhớ tạm!' : 'Không thể sao chép tự động, vui lòng copy thủ công.', ok ? 'success' : 'warning');
+        });
+      }
+    });
+  }
+
+  /* -------------------------------------------------------------------------- */
+  /* Tab 1: Overview Dashboard & Live SSE Logs                                  */
+  /* -------------------------------------------------------------------------- */
+
+  function startDashboardTimer() {
+    stopDashboardTimer();
+    state.dashboardTimer = window.setInterval(() => {
+      if (state.authenticated && state.activeTab === 'overview') {
+        loadDashboard({ silent: true });
+      }
+    }, DASHBOARD_REFRESH_MS);
+  }
+
+  function stopDashboardTimer() {
+    if (state.dashboardTimer) {
+      window.clearInterval(state.dashboardTimer);
+      state.dashboardTimer = null;
+    }
+  }
+
+  async function loadDashboard({ silent = false } = {}) {
+    try {
+      const d = await apiJson('/api/admin/dashboard');
+      if (!d) return;
+
+      if (d.app_name) state.appName = d.app_name;
+      if (d.version) {
+        state.version = d.version;
+        state.currentAppVersion = d.version;
+      }
+      updateBranding();
+
+      $('kpi-app-version').textContent = d.version ? (String(d.version).startsWith('v') ? d.version : `v${d.version}`) : '--';
+      const metaParts = [];
+      if (d.arch) metaParts.push(d.arch);
+      if (d.go_version) metaParts.push(d.go_version);
+      $('kpi-app-meta').textContent = metaParts.join(' · ') || 'Máy chủ Go';
+
+      $('kpi-ytdlp-version').textContent = d.ytdlp_version || 'Chưa rõ';
+      $('kpi-ytdlp-meta').textContent = d.github_repo ? `Repo: ${d.github_repo}` : 'Trích xuất YouTube';
+
+      const depsEl = $('kpi-deps-status');
+      depsEl.innerHTML =
+        `<span class="badge ${d.ffmpeg_ok ? 'badge--success' : 'badge--danger'}">ffmpeg: ${d.ffmpeg_ok ? 'OK' : 'Thiếu'}</span>` +
+        `<span class="badge ${d.deno_ok ? 'badge--success' : 'badge--warning'}">deno: ${d.deno_ok ? 'OK' : 'Thiếu'}</span>`;
+      $('kpi-deps-meta').textContent = d.ffmpeg_ok
+        ? 'Sẵn sàng chuyển mã MP3/MP4'
+        : 'Cần cài đặt ffmpeg để phát audio/video';
+
+      const cookiesEl = $('kpi-cookies-status');
+      cookiesEl.innerHTML = d.cookies_active
+        ? '<span class="badge badge--success">Đã nạp</span>'
+        : '<span class="badge badge--warning">Chưa nạp</span>';
+      $('kpi-cookies-meta').textContent = d.cookies_active
+        ? 'Đang hỗ trợ xác thực YouTube'
+        : 'Nên nạp để tránh bị chặn bot';
+
+      const alloc = Number(d.mem_alloc_mb);
+      const sys = Number(d.mem_sys_mb);
+      $('kpi-ram').textContent = Number.isFinite(alloc) ? `${alloc.toFixed(1)} MB` : '--';
+      $('kpi-ram-meta').textContent = `Sys: ${Number.isFinite(sys) ? sys.toFixed(1) : '--'} MB · Uptime: ${formatUptime(d.uptime_sec)}`;
+
+      const active = Number(d.active_streams) || 0;
+      const maxS = Number(d.max_streams) || 0;
+      $('kpi-streams').textContent = `${active} / ${maxS}`;
+
+      const musicCount = Number(d.music_count) || 0;
+      $('kpi-music-count').textContent = `${musicCount} bài`;
+      $('kpi-music-bytes').textContent = `Dung lượng: ${formatBytes(d.music_bytes)}`;
+
+      $('conn-lan-url').value = d.lan_url || window.location.origin;
+      $('conn-ext-url').value = d.external_url_template || '--';
+
+      const lanBadge = $('conn-lan-badge');
+      if (d.require_key_on_lan) {
+        lanBadge.className = 'badge badge--warning';
+        lanBadge.textContent = 'LAN yêu cầu key';
+      } else {
+        lanBadge.className = 'badge badge--success';
+        lanBadge.textContent = 'LAN không cần key';
+      }
+    } catch (err) {
+      if (!silent && err.status !== 401) {
+        showToast(`Không thể tải tổng quan: ${err.message}`, 'error');
+      }
+    }
+  }
+
+  function updateSseBadge(statusText, tone) {
+    const badge = $('log-sse-badge');
+    const mini = $('sse-mini-status');
+    const miniLabel = mini ? mini.querySelector('.status-label') : null;
+
+    if (badge) {
+      badge.className = `badge badge--${tone === 'ok' ? 'success' : tone === 'warn' ? 'warning' : tone === 'danger' ? 'danger' : 'neutral'}`;
+      badge.textContent = statusText;
+    }
+    if (mini && miniLabel) {
+      mini.className = `status-pill status-pill--${tone === 'ok' ? 'ok' : tone === 'warn' ? 'warn' : tone === 'danger' ? 'danger' : 'muted'}`;
+      miniLabel.textContent = `Log: ${statusText}`;
+    }
+  }
+
+  function appendLogEntry(entry) {
+    const consoleEl = $('log-console');
+    if (!consoleEl) return;
+
+    const empty = consoleEl.querySelector('.log-empty');
+    if (empty) empty.remove();
+
+    const ts = formatTimeOnly(entry.ts);
+    const level = String(entry.level || 'INFO').toUpperCase().replace(/[^A-Z]/g, '') || 'INFO';
+    const msg = entry.msg !== undefined ? String(entry.msg) : '';
+
+    const line = document.createElement('div');
+    line.className = 'log-line';
+
+    const tsEl = document.createElement('span');
+    tsEl.className = 'log-ts';
+    tsEl.textContent = ts;
+
+    const lvlEl = document.createElement('span');
+    lvlEl.className = `log-lvl log-lvl--${level}`;
+    lvlEl.textContent = level;
+
+    const msgEl = document.createElement('span');
+    msgEl.className = 'log-msg';
+    msgEl.textContent = msg;
+
+    line.appendChild(tsEl);
+    line.appendChild(lvlEl);
+    line.appendChild(msgEl);
+    consoleEl.appendChild(line);
+
+    state.logCount++;
+    while (consoleEl.children.length > MAX_LOG_LINES) {
+      consoleEl.removeChild(consoleEl.firstChild);
+    }
+
+    if ($('log-autoscroll').checked) {
+      consoleEl.scrollTop = consoleEl.scrollHeight;
+    }
+  }
+
+  function connectLogSSE() {
+    disconnectLogSSE();
+    if (!state.authenticated || typeof EventSource === 'undefined') return;
+
+    updateSseBadge('Đang kết nối...', 'neutral');
+    const es = new EventSource('/api/admin/logs', { withCredentials: true });
+    state.eventSource = es;
+
+    es.onopen = () => {
+      state.sseRetryCount = 0;
+      updateSseBadge('Đã kết nối', 'ok');
+    };
+
+    es.onmessage = (event) => {
+      if (!event || !event.data) return;
+      try {
+        const parsed = JSON.parse(event.data);
+        if (parsed && typeof parsed === 'object') {
+          appendLogEntry(parsed);
+        } else {
+          appendLogEntry({ ts: Date.now(), level: 'INFO', msg: String(event.data) });
+        }
+      } catch {
+        appendLogEntry({ ts: Date.now(), level: 'INFO', msg: String(event.data) });
+      }
+    };
+
+    es.onerror = () => {
+      state.sseRetryCount++;
+      if (state.sseRetryCount > 4) {
+        updateSseBadge('Mất kết nối', 'danger');
+      } else {
+        updateSseBadge('Đang kết nối lại...', 'warn');
+      }
+    };
+  }
+
+  function disconnectLogSSE() {
+    if (state.eventSource) {
+      try {
+        state.eventSource.close();
+      } catch {
+        // ignore
+      }
+      state.eventSource = null;
+    }
+    updateSseBadge('Ngắt kết nối', 'muted');
+  }
+
+  function bindOverview() {
+    $('btn-refresh-dashboard').addEventListener('click', () => {
+      loadDashboard();
+      showToast('Đã làm mới thông số hệ thống.', 'info', 2000);
+    });
+    $('btn-clear-logs').addEventListener('click', () => {
+      const consoleEl = $('log-console');
+      consoleEl.innerHTML = '<div class="log-empty">Đã xóa hiển thị nhật ký. Đang chờ dòng mới...</div>';
+      state.logCount = 0;
+    });
+  }
+
+  /* -------------------------------------------------------------------------- */
+  /* Tab 2: YouTube, Video Player & Radio                                       */
+  /* -------------------------------------------------------------------------- */
+
+  function clearMediaElements() {
+    const video = $('player-video');
+    const audio = $('player-audio');
+    const embedSlot = $('player-embed-slot');
+
+    if (video) {
+      try { video.pause(); } catch {}
+      video.removeAttribute('src');
+      try { video.load(); } catch {}
+    }
+    if (audio) {
+      try { audio.pause(); } catch {}
+      audio.removeAttribute('src');
+      try { audio.load(); } catch {}
+    }
+    if (embedSlot) {
+      embedSlot.innerHTML = '';
+    }
+  }
+
+  function stopMediaPlayer() {
+    clearMediaElements();
+    state.currentMedia = null;
+    $('media-player-card').classList.add('hidden');
+  }
+
+  function renderActivePlayer() {
+    const item = state.currentMedia;
+    if (!item) {
+      stopMediaPlayer();
+      return;
+    }
+
+    // Pause inline library preview so two streams don't overlap
+    stopLibraryPreview();
+
+    const card = $('media-player-card');
+    card.classList.remove('hidden');
+
+    $('player-title').textContent = item.title || 'Không rõ tiêu đề';
+    $('player-channel').textContent = item.channel || item.source || '';
+
+    const srcBadge = $('player-source-badge');
+    const liveBadge = $('player-live-badge');
+    const durBadge = $('player-duration-badge');
+
+    if (item.type === 'radio') {
+      srcBadge.textContent = item.source ? `Radio · ${item.source}` : 'Radio trực tuyến';
+      srcBadge.className = 'badge badge--warning';
+      liveBadge.classList.remove('hidden');
+      durBadge.classList.add('hidden');
+      state.playerMode = 'audio';
+    } else {
+      srcBadge.textContent = 'YouTube';
+      srcBadge.className = 'badge badge--accent';
+      liveBadge.classList.toggle('hidden', !item.live);
+      const durText = formatDuration(item.duration);
+      durBadge.textContent = durText;
+      durBadge.classList.toggle('hidden', !durText || Boolean(item.live));
+    }
+
+    // Mode buttons availability
+    document.querySelectorAll('[data-player-mode]').forEach((btn) => {
+      const m = btn.dataset.playerMode;
+      const disabled = item.type === 'radio' && m !== 'audio';
+      btn.disabled = disabled;
+      btn.classList.toggle('active', m === state.playerMode);
+    });
+
+    $('player-quality-wrap').classList.toggle('hidden', state.playerMode !== 'video' || item.type === 'radio');
+
+    // Clear previous streams immediately before loading the new one
+    clearMediaElements();
+
+    const videoWrap = $('player-video-wrap');
+    const audioWrap = $('player-audio-wrap');
+    const embedWrap = $('player-embed-wrap');
+    videoWrap.classList.add('hidden');
+    audioWrap.classList.add('hidden');
+    embedWrap.classList.add('hidden');
+
+    if (state.playerMode === 'video' && item.type === 'youtube') {
+      videoWrap.classList.remove('hidden');
+      const video = $('player-video');
+      const q = encodeURIComponent(state.playerQuality || '480');
+      video.src = `/stream.mp4?id=${encodeURIComponent(item.id)}&q=${q}`;
+      video.play().catch(() => {});
+    } else if (state.playerMode === 'audio') {
+      audioWrap.classList.remove('hidden');
+      const audio = $('player-audio');
+      const hint = $('player-audio-hint');
+      if (item.type === 'radio') {
+        audio.src = `/stream.mp3?url=${encodeURIComponent(item.url)}`;
+        hint.textContent = `Đang phát trực tiếp đài Radio qua máy chủ (${item.source || 'Stream'}).`;
+      } else {
+        audio.src = `/stream.mp3?id=${encodeURIComponent(item.id)}`;
+        hint.textContent = 'Đang phát luồng âm thanh MP3 chuyển mã qua máy chủ.';
+      }
+      audio.play().catch(() => {});
+    } else if (state.playerMode === 'embed' && item.type === 'youtube') {
+      embedWrap.classList.remove('hidden');
+      const slot = $('player-embed-slot');
+      if (isValidYouTubeId(item.id)) {
+        const iframe = document.createElement('iframe');
+        iframe.src = `https://www.youtube-nocookie.com/embed/${encodeURIComponent(item.id)}?autoplay=1&rel=0`;
+        iframe.setAttribute('allow', 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share');
+        iframe.setAttribute('allowfullscreen', '');
+        iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+        iframe.title = item.title || 'YouTube Video Player';
+        slot.appendChild(iframe);
+      } else {
+        const errP = document.createElement('p');
+        errP.className = 'empty-state';
+        errP.textContent = 'Mã video YouTube không hợp lệ để nhúng.';
+        slot.appendChild(errP);
+      }
+    }
+
+    card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function playYouTubeItem(item, mode = 'video') {
+    if (!item || !item.id) return;
+    state.currentMedia = {
+      type: 'youtube',
+      id: item.id,
+      title: item.title || 'Không rõ tiêu đề',
+      channel: item.channel || '',
+      duration: item.duration || '',
+      live: Boolean(item.live),
+    };
+    state.playerMode = mode;
+    renderActivePlayer();
+    loadRelatedVideos(item.id, state.lastSearchQuery || item.title || '');
+  }
+
+  function playRadioStation(radio) {
+    if (!radio || !radio.url) return;
+    state.currentMedia = {
+      type: 'radio',
+      title: radio.name || 'Đài Radio',
+      channel: radio.source || 'Radio trực tuyến',
+      url: radio.url,
+      source: radio.source || '',
+      live: true,
+    };
+    state.playerMode = 'audio';
+    renderActivePlayer();
+  }
+
+  function buildVideoCard(item, idx, listType) {
+    const thumbUrl = safeUrl(item.thumb, true);
+    const durText = formatDuration(item.duration);
+    const liveHtml = item.live ? '<span class="thumb-badge thumb-badge--live">LIVE</span>' : (durText ? `<span class="thumb-badge">${escapeHtml(durText)}</span>` : '');
+    const thumbHtml = thumbUrl
+      ? `<img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(item.title || '')}" loading="lazy" data-fallback-img="1">`
+      : '<div class="thumb-fallback" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="20" height="14" rx="3"></rect><polygon points="10,9 16,12 10,15" fill="currentColor" stroke="none"></polygon></svg></div>';
+
+    return `
+      <article class="video-card" data-list="${escapeHtml(listType)}" data-index="${idx}">
+        <div class="video-thumb-wrap">
+          ${thumbHtml}
+          ${liveHtml}
+        </div>
+        <div class="video-body">
+          <h3 class="video-title" title="${escapeHtml(item.title || '')}">${escapeHtml(item.title || 'Không rõ tiêu đề')}</h3>
+          <div class="video-channel">${escapeHtml(item.channel || 'YouTube')}</div>
+          <div class="video-actions">
+            <button type="button" class="btn btn--primary btn--sm" data-play-action="video">Xem Video</button>
+            <button type="button" class="btn btn--secondary btn--sm" data-play-action="audio">Nghe Audio</button>
+          </div>
+        </div>
+      </article>
+    `;
+  }
+
+  function attachFallbackImageHandlers(container) {
+    container.querySelectorAll('img[data-fallback-img]').forEach((img) => {
+      img.addEventListener('error', () => {
+        const fallback = document.createElement('div');
+        fallback.className = 'thumb-fallback';
+        fallback.setAttribute('aria-hidden', 'true');
+        fallback.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="20" height="14" rx="3"></rect><polygon points="10,9 16,12 10,15" fill="currentColor" stroke="none"></polygon></svg>';
+        img.replaceWith(fallback);
+      }, { once: true });
+    });
+  }
+
+  async function searchYouTube(query) {
+    const q = query.trim();
+    if (!q) {
+      showToast('Vui lòng nhập từ khóa tìm kiếm YouTube.', 'warning');
+      return;
+    }
+    state.lastSearchQuery = q;
+    const grid = $('yt-results-grid');
+    const countEl = $('yt-results-count');
+    const btn = $('yt-search-btn');
+
+    setButtonLoading(btn, true, 'Đang tìm...');
+    grid.innerHTML = '<div class="empty-state"><div class="spinner" style="margin:0 auto 10px;"></div><p>Đang tìm kiếm trên YouTube...</p></div>';
+    countEl.textContent = '';
+
+    try {
+      const res = await fetch(`/search?q=${encodeURIComponent(q)}&n=20`, {
+        credentials: 'same-origin',
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const items = await res.json();
+      state.ytResults = Array.isArray(items) ? items : [];
+
+      if (state.ytResults.length === 0) {
+        grid.innerHTML = '<div class="empty-state"><p>Không tìm thấy kết quả phù hợp. Hãy thử từ khóa khác.</p></div>';
+        countEl.textContent = '0 kết quả';
+        return;
+      }
+
+      grid.innerHTML = state.ytResults.map((item, i) => buildVideoCard(item, i, 'search')).join('');
+      attachFallbackImageHandlers(grid);
+      countEl.textContent = `${state.ytResults.length} kết quả`;
+    } catch (err) {
+      grid.innerHTML = `<div class="empty-state"><p class="text-danger">Lỗi tìm kiếm: ${escapeHtml(err.message)}</p></div>`;
+      showToast(`Tìm kiếm YouTube lỗi: ${err.message}`, 'error');
+    } finally {
+      setButtonLoading(btn, false);
+    }
+  }
+
+  async function loadRelatedVideos(videoId, q = '') {
+    const card = $('yt-related-card');
+    const grid = $('yt-related-grid');
+    const countEl = $('yt-related-count');
+    if (!videoId) {
+      card.classList.add('hidden');
+      return;
+    }
+
+    card.classList.remove('hidden');
+    grid.innerHTML = '<div class="empty-state"><div class="spinner" style="margin:0 auto 8px;"></div><p>Đang tải bài gợi ý tiếp theo...</p></div>';
+    countEl.textContent = '';
+
+    try {
+      const params = new URLSearchParams({ id: videoId, n: '20' });
+      if (q) params.set('q', q);
+      const res = await fetch(`/related?${params.toString()}`, {
+        credentials: 'same-origin',
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const items = await res.json();
+      state.ytRelated = Array.isArray(items) ? items : [];
+
+      if (state.ytRelated.length === 0) {
+        card.classList.add('hidden');
+        return;
+      }
+
+      grid.innerHTML = state.ytRelated.map((item, i) => buildVideoCard(item, i, 'related')).join('');
+      attachFallbackImageHandlers(grid);
+      countEl.textContent = `${state.ytRelated.length} gợi ý`;
+    } catch {
+      card.classList.add('hidden');
+    }
+  }
+
+  async function loadRadios(query = '') {
+    const list = $('radio-list');
+    list.innerHTML = '<div class="empty-state"><div class="spinner" style="margin:0 auto 8px;"></div><p>Đang tải danh sách đài Radio...</p></div>';
+
+    try {
+      const url = query.trim() ? `/radio?q=${encodeURIComponent(query.trim())}` : '/radio';
+      const res = await fetch(url, { credentials: 'same-origin' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const items = await res.json();
+      state.radioItems = Array.isArray(items) ? items : [];
+      state.radioLoaded = true;
+
+      if (state.radioItems.length === 0) {
+        list.innerHTML = '<div class="empty-state"><p>Không có đài Radio nào phù hợp.</p></div>';
+        return;
+      }
+
+      list.innerHTML = state.radioItems.map((r, i) => {
+        const logoUrl = safeUrl(r.logo, true);
+        const logoHtml = logoUrl
+          ? `<img src="${escapeHtml(logoUrl)}" alt="" loading="lazy" data-fallback-logo="1">`
+          : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="2"></circle><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"></path></svg>';
+        return `
+          <div class="radio-card" data-radio-index="${i}">
+            <div class="radio-logo">${logoHtml}</div>
+            <div class="radio-info">
+              <div class="radio-name" title="${escapeHtml(r.name || '')}">${escapeHtml(r.name || 'Radio')}</div>
+              <div class="radio-source">${escapeHtml(r.source || 'Stream')}</div>
+            </div>
+            <button type="button" class="btn btn--secondary btn--sm" data-play-radio="${i}">Nghe</button>
+          </div>
+        `;
+      }).join('');
+
+      list.querySelectorAll('img[data-fallback-logo]').forEach((img) => {
+        img.addEventListener('error', () => {
+          img.replaceWith(document.createTextNode('📻'));
+        }, { once: true });
+      });
+    } catch (err) {
+      list.innerHTML = `<div class="empty-state"><p class="text-danger">Không thể tải Radio: ${escapeHtml(err.message)}</p></div>`;
+    }
+  }
+
+  function bindYouTube() {
+    $('yt-search-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      searchYouTube($('yt-search-input').value);
+    });
+
+    $('player-close-btn').addEventListener('click', () => {
+      stopMediaPlayer();
+      showToast('Đã dừng phát và giải phóng luồng.', 'info', 2000);
+    });
+
+    document.querySelectorAll('[data-player-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!state.currentMedia || btn.disabled) return;
+        const mode = btn.dataset.playerMode;
+        if (state.playerMode === mode) return;
+        state.playerMode = mode;
+        renderActivePlayer();
+      });
+    });
+
+    $('player-quality').addEventListener('change', (e) => {
+      state.playerQuality = e.target.value;
+      if (state.currentMedia && state.currentMedia.type === 'youtube' && state.playerMode === 'video') {
+        renderActivePlayer();
+      }
+    });
+
+    const handleGridClick = (e) => {
+      const btn = e.target.closest('[data-play-action]');
+      if (!btn) return;
+      const card = btn.closest('.video-card');
+      if (!card) return;
+      const listType = card.dataset.list;
+      const idx = Number(card.dataset.index);
+      const sourceList = listType === 'related' ? state.ytRelated : state.ytResults;
+      const item = sourceList[idx];
+      if (item) {
+        playYouTubeItem(item, btn.dataset.playAction === 'audio' ? 'audio' : 'video');
+      }
+    };
+
+    $('yt-results-grid').addEventListener('click', handleGridClick);
+    $('yt-related-grid').addEventListener('click', handleGridClick);
+
+    $('radio-filter-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      loadRadios($('radio-filter-input').value);
+    });
+
+    $('radio-list').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-play-radio]');
+      if (!btn) return;
+      const radio = state.radioItems[Number(btn.dataset.playRadio)];
+      if (radio) playRadioStation(radio);
+    });
+  }
+
+  /* -------------------------------------------------------------------------- */
+  /* Tab 3: Music Library                                                       */
+  /* -------------------------------------------------------------------------- */
+
+  function stopLibraryPreview() {
+    const audio = $('lib-preview-audio');
+    if (audio) {
+      try { audio.pause(); } catch {}
+      audio.removeAttribute('src');
+      try { audio.load(); } catch {}
+    }
+    $('lib-preview-bar').classList.add('hidden');
+  }
+
+  function playLibraryPreview(item) {
+    if (!item || !item.id) return;
+    stopMediaPlayer(); // avoid overlapping audio with YouTube player
+    const bar = $('lib-preview-bar');
+    const audio = $('lib-preview-audio');
+    $('lib-preview-title').textContent = item.title || item.id;
+    audio.src = `/library/stream?f=${encodeURIComponent(item.id)}`;
+    bar.classList.remove('hidden');
+    audio.play().catch(() => {});
+  }
+
+  async function loadMusicLibrary(query = '') {
+    state.musicQuery = query.trim();
+    const tbody = $('lib-table-body');
+    tbody.innerHTML = '<tr><td colspan="5" class="table-empty">Đang tải danh sách nhạc...</td></tr>';
+
+    try {
+      const path = state.musicQuery
+        ? `/api/admin/music?q=${encodeURIComponent(state.musicQuery)}`
+        : '/api/admin/music';
+      const data = await apiJson(path);
+      state.musicLoaded = true;
+
+      const items = Array.isArray(data && data.items) ? data.items : [];
+      state.musicItems = items;
+
+      $('lib-total-count').textContent = String((data && data.total_count) ?? items.length);
+      $('lib-total-bytes').textContent = formatBytes((data && data.total_bytes) ?? 0);
+
+      if (items.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" class="table-empty">Chưa có bài hát nào trong kho nhạc.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = items.map((item, idx) => `
+        <tr data-music-index="${idx}">
+          <td><strong>${escapeHtml(item.title || item.id || '')}</strong></td>
+          <td class="muted">${escapeHtml(item.artist || '--')}</td>
+          <td class="col-num mono">${escapeHtml(formatBytes(item.size))}</td>
+          <td class="muted small">${escapeHtml(formatDateTime(item.mtime))}</td>
+          <td class="col-actions">
+            <div class="table-actions">
+              <button type="button" class="btn btn--secondary btn--sm" data-lib-action="play">Nghe thử</button>
+              <button type="button" class="btn btn--ghost btn--sm" data-lib-action="rename">Đổi tên</button>
+              <button type="button" class="btn btn--danger-soft btn--sm" data-lib-action="delete">Xóa</button>
+            </div>
+          </td>
+        </tr>
+      `).join('');
+    } catch (err) {
+      if (err.status !== 401) {
+        tbody.innerHTML = `<tr><td colspan="5" class="table-empty text-danger">Lỗi tải kho nhạc: ${escapeHtml(err.message)}</td></tr>`;
+        showToast(`Không thể tải kho nhạc: ${err.message}`, 'error');
+      }
+    }
+  }
+
+  function uploadMusicFiles(fileList) {
+    const files = Array.from(fileList || []).filter((f) => f && f.size >= 0);
+    if (files.length === 0) return;
+
+    const progressWrap = $('upload-progress-wrap');
+    const progressLabel = $('upload-progress-label');
+    const progressPct = $('upload-progress-pct');
+    const progressBar = $('upload-progress-bar');
+    const resultBox = $('upload-result-box');
+
+    const formData = new FormData();
+    files.forEach((f) => formData.append('files', f));
+
+    progressWrap.classList.remove('hidden');
+    resultBox.classList.add('hidden');
+    progressLabel.textContent = `Đang tải lên ${files.length} tệp...`;
+    progressPct.textContent = '0%';
+    progressBar.style.width = '0%';
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/admin/music/upload', true);
+    xhr.withCredentials = true;
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+        progressPct.textContent = `${pct}%`;
+        progressBar.style.width = `${pct}%`;
+        progressLabel.textContent = `Đang tải lên (${formatBytes(e.loaded)} / ${formatBytes(e.total)})...`;
+      }
+    };
+
+    xhr.onload = () => {
+      progressWrap.classList.add('hidden');
+      $('upload-file-input').value = '';
+
+      if (xhr.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+
+      let data = null;
+      try {
+        data = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        data = null;
+      }
+
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const errMsg = (data && (data.error || data.message)) || `Lỗi HTTP ${xhr.status}`;
+        showToast(`Tải lên thất bại: ${errMsg}`, 'error');
+        resultBox.className = 'upload-result alert alert--danger';
+        resultBox.textContent = `Tải lên thất bại: ${errMsg}`;
+        resultBox.classList.remove('hidden');
+        return;
+      }
+
+      const uploaded = Array.isArray(data && data.uploaded) ? data.uploaded : [];
+      const errors = Array.isArray(data && data.errors) ? data.errors : [];
+
+      const parts = [];
+      if (uploaded.length > 0) {
+        parts.push(`<div class="text-success"><strong>Đã tải lên thành công ${uploaded.length} tệp.</strong></div>`);
+      }
+      if (errors.length > 0) {
+        const errItems = errors.map((item) => {
+          const text = typeof item === 'string'
+            ? item
+            : (item && (item.error || item.message || item.name || item.file)) || JSON.stringify(item);
+          return `<li>${escapeHtml(text)}</li>`;
+        }).join('');
+        parts.push(`<div class="text-danger" style="margin-top:6px;"><strong>${errors.length} tệp bị lỗi:</strong><ul>${errItems}</ul></div>`);
+      }
+
+      resultBox.className = 'upload-result';
+      resultBox.innerHTML = parts.join('') || 'Hoàn tất tải lên.';
+      resultBox.classList.remove('hidden');
+
+      if (uploaded.length > 0 && errors.length === 0) {
+        showToast(`Đã tải lên ${uploaded.length} bài hát!`, 'success');
+      } else if (uploaded.length > 0 && errors.length > 0) {
+        showToast(`Tải lên ${uploaded.length} tệp thành công, ${errors.length} lỗi.`, 'warning');
+      } else if (errors.length > 0) {
+        showToast(`Không thể tải lên (${errors.length} lỗi).`, 'error');
+      }
+
+      loadMusicLibrary(state.musicQuery);
+      loadDashboard({ silent: true });
+    };
+
+    xhr.onerror = () => {
+      progressWrap.classList.add('hidden');
+      $('upload-file-input').value = '';
+      showToast('Lỗi mạng khi tải tệp lên máy chủ.', 'error');
+    };
+
+    xhr.send(formData);
+  }
+
+  function bindLibrary() {
+    const dropzone = $('upload-dropzone');
+    const fileInput = $('upload-file-input');
+
+    dropzone.addEventListener('click', () => fileInput.click());
+    dropzone.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        fileInput.click();
+      }
+    });
+
+    fileInput.addEventListener('change', () => {
+      if (fileInput.files && fileInput.files.length > 0) {
+        uploadMusicFiles(fileInput.files);
+      }
+    });
+
+    ['dragenter', 'dragover'].forEach((evt) => {
+      dropzone.addEventListener(evt, (e) => {
+        e.preventDefault();
+        dropzone.classList.add('dragover');
+      });
+    });
+    ['dragleave', 'drop'].forEach((evt) => {
+      dropzone.addEventListener(evt, (e) => {
+        e.preventDefault();
+        dropzone.classList.remove('dragover');
+      });
+    });
+    dropzone.addEventListener('drop', (e) => {
+      const files = e.dataTransfer && e.dataTransfer.files;
+      if (files && files.length > 0) {
+        uploadMusicFiles(files);
+      }
+    });
+
+    $('lib-preview-close').addEventListener('click', stopLibraryPreview);
+
+    $('lib-search-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      loadMusicLibrary($('lib-search-input').value);
+    });
+    $('lib-refresh-btn').addEventListener('click', () => {
+      loadMusicLibrary($('lib-search-input').value);
+    });
+
+    $('lib-table-body').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-lib-action]');
+      if (!btn) return;
+      const row = btn.closest('tr[data-music-index]');
+      if (!row) return;
+      const item = state.musicItems[Number(row.dataset.musicIndex)];
+      if (!item) return;
+
+      const action = btn.dataset.libAction;
+      if (action === 'play') {
+        playLibraryPreview(item);
+      } else if (action === 'rename') {
+        openRenameModal(item.id, item.title || item.id);
+      } else if (action === 'delete') {
+        const ok = await confirmDialog({
+          title: 'Xóa bài hát',
+          message: `Bạn có chắc chắn muốn xóa bài hát "${item.title || item.id}"? Hành động này không thể hoàn tác.`,
+          okText: 'Xóa bài hát',
+          okClass: 'btn--danger',
+        });
+        if (!ok) return;
+        try {
+          await apiJson(`/api/admin/music?id=${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+          showToast('Đã xóa bài hát.', 'success');
+          loadMusicLibrary(state.musicQuery);
+          loadDashboard({ silent: true });
+        } catch (err) {
+          showToast(`Xóa thất bại: ${err.message}`, 'error');
+        }
+      }
+    });
+  }
+
+  /* -------------------------------------------------------------------------- */
+  /* Tab 4: YouTube Cookies                                                     */
+  /* -------------------------------------------------------------------------- */
+
+  function renderCookiesStatus(info) {
+    const banner = $('cookies-status-banner');
+    const title = $('cookies-status-title');
+    const meta = $('cookies-status-meta');
+    const delBtn = $('btn-delete-cookies');
+
+    if (info && info.exists) {
+      banner.className = 'status-banner status-banner--ok';
+      title.textContent = 'Đã nạp cookies.txt';
+      meta.textContent = `Dung lượng: ${formatBytes(info.size)} · Cập nhật: ${formatDateTime(info.updated_at)}`;
+      delBtn.disabled = false;
+    } else {
+      banner.className = 'status-banner status-banner--warn';
+      title.textContent = 'Chưa nạp cookies.txt';
+      meta.textContent = 'YouTube có thể chặn bot nếu máy chủ chạy trên IP VPS/Cloud.';
+      delBtn.disabled = true;
+    }
+  }
+
+  async function loadCookiesStatus() {
+    try {
+      const info = await apiJson('/api/admin/cookies');
+      state.cookiesLoaded = true;
+      renderCookiesStatus(info);
+    } catch (err) {
+      if (err.status !== 401) {
+        showToast(`Không thể kiểm tra cookies: ${err.message}`, 'error');
+      }
+    }
+  }
+
+  function bindCookies() {
+    $('cookies-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fileInput = $('cookies-file');
+      const textarea = $('cookies-textarea');
+      const file = fileInput.files && fileInput.files[0];
+      const content = textarea.value.trim();
+      const btn = $('btn-save-cookies');
+
+      if (!file && !content) {
+        showToast('Vui lòng chọn tệp cookies.txt hoặc dán nội dung Netscape.', 'warning');
+        return;
+      }
+
+      setButtonLoading(btn, true, 'Đang lưu...');
+      try {
+        let data;
+        if (file) {
+          const fd = new FormData();
+          fd.append('file', file);
+          data = await apiJson('/api/admin/cookies', { method: 'POST', body: fd });
+        } else {
+          data = await apiJson('/api/admin/cookies', { method: 'POST', body: { content } });
+        }
+
+        // Clear sensitive inputs immediately after saving
+        fileInput.value = '';
+        textarea.value = '';
+
+        renderCookiesStatus({ exists: true, size: data.size, updated_at: data.updated_at });
+        setAlert($('cookies-test-result'), '');
+        showToast('Đã lưu cookies.txt thành công!', 'success');
+        loadDashboard({ silent: true });
+      } catch (err) {
+        showToast(`Lưu cookies thất bại: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(btn, false);
+      }
+    });
+
+    $('btn-test-cookies').addEventListener('click', async () => {
+      const btn = $('btn-test-cookies');
+      const resultEl = $('cookies-test-result');
+      setButtonLoading(btn, true, 'Đang kiểm tra...');
+      setAlert(resultEl, '');
+
+      try {
+        const res = await apiJson('/api/admin/cookies/test', { method: 'POST' });
+        if (res && res.ok) {
+          const used = res.cookies_used ? ' (có sử dụng cookies)' : ' (không sử dụng cookies)';
+          setAlert(resultEl, `Kiểm tra thành công! Đã đọc được video: "${res.title || 'YouTube OK'}"${used}.`, 'success');
+          showToast('Test YouTube thành công!', 'success');
+        } else {
+          setAlert(resultEl, `Kiểm tra thất bại: ${(res && res.error) || 'Không rõ lỗi'}.`, 'danger');
+          showToast('Test YouTube thất bại.', 'error');
+        }
+      } catch (err) {
+        setAlert(resultEl, `Lỗi kiểm tra YouTube: ${err.message}`, 'danger');
+        showToast(`Lỗi test YouTube: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(btn, false);
+      }
+    });
+
+    $('btn-delete-cookies').addEventListener('click', async () => {
+      const ok = await confirmDialog({
+        title: 'Xóa cookies.txt',
+        message: 'Bạn có chắc muốn xóa tệp cookies.txt đang lưu trên máy chủ?',
+        okText: 'Xóa Cookies',
+        okClass: 'btn--danger',
+      });
+      if (!ok) return;
+
+      try {
+        await apiJson('/api/admin/cookies', { method: 'DELETE' });
+        renderCookiesStatus({ exists: false });
+        setAlert($('cookies-test-result'), '');
+        showToast('Đã xóa cookies.txt.', 'success');
+        loadDashboard({ silent: true });
+      } catch (err) {
+        showToast(`Xóa cookies thất bại: ${err.message}`, 'error');
+      }
+    });
+  }
+
+  /* -------------------------------------------------------------------------- */
+  /* Tab 5: Updates                                                             */
+  /* -------------------------------------------------------------------------- */
+
+  function populateHourSelect() {
+    const sel = $('upd-auto-hour');
+    if (!sel || sel.options.length > 0) return;
+    for (let h = 0; h < 24; h++) {
+      const opt = document.createElement('option');
+      opt.value = String(h);
+      opt.textContent = `${String(h).padStart(2, '0')}:00`;
+      sel.appendChild(opt);
+    }
+  }
+
+  function renderUpdatesStatus(u) {
+    if (!u) return;
+    if (u.app_version) state.currentAppVersion = u.app_version;
+
+    $('updates-last-check').textContent = u.last_check
+      ? `Lần kiểm tra cuối: ${formatDateTime(u.last_check)}`
+      : 'Lần kiểm tra cuối: Chưa kiểm tra';
+
+    $('updates-busy-banner').classList.toggle('hidden', !u.updating);
+
+    // yt-dlp card
+    $('upd-ytdlp-current').textContent = u.ytdlp_version || '--';
+    $('upd-ytdlp-latest').textContent = u.ytdlp_latest || '--';
+    const ytBadge = $('ytdlp-update-badge');
+    if (u.ytdlp_update_available) {
+      ytBadge.className = 'badge badge--warning';
+      ytBadge.textContent = 'Có bản mới';
+    } else if (u.ytdlp_latest) {
+      ytBadge.className = 'badge badge--success';
+      ytBadge.textContent = 'Đã mới nhất';
+    } else {
+      ytBadge.className = 'badge badge--neutral';
+      ytBadge.textContent = 'Chưa kiểm tra';
+    }
+
+    $('upd-auto-ytdlp').checked = Boolean(u.auto_update_ytdlp);
+    const hour = Number(u.auto_update_hour);
+    $('upd-auto-hour').value = Number.isFinite(hour) && hour >= 0 && hour <= 23 ? String(hour) : '3';
+
+    // App card
+    $('upd-github-repo').textContent = u.github_repo || '--';
+    $('upd-app-current').textContent = u.app_version || '--';
+    $('upd-app-latest').textContent = u.app_latest || '--';
+
+    const appBadge = $('app-update-badge');
+    if (u.app_update_available) {
+      appBadge.className = 'badge badge--warning';
+      appBadge.textContent = 'Có bản mới';
+    } else if (u.app_latest) {
+      appBadge.className = 'badge badge--success';
+      appBadge.textContent = 'Đã mới nhất';
+    } else {
+      appBadge.className = 'badge badge--neutral';
+      appBadge.textContent = 'Chưa kiểm tra';
+    }
+
+    $('btn-update-app').disabled = !u.app_update_available || Boolean(u.updating);
+    $('btn-rollback-app').disabled = !u.has_previous || Boolean(u.updating);
+
+    // Update dot in sidebar
+    const hasAnyUpdate = Boolean(u.ytdlp_update_available || u.app_update_available);
+    $('nav-update-dot').classList.toggle('hidden', !hasAnyUpdate);
+
+    // Release notes (strictly textContent)
+    const notesWrap = $('upd-release-notes-wrap');
+    const notesPre = $('upd-release-notes');
+    const releaseLink = $('upd-release-link');
+    const notes = typeof u.app_release_notes === 'string' ? u.app_release_notes.trim() : '';
+    const relUrl = safeUrl(u.app_release_url, false);
+
+    if (notes || relUrl) {
+      notesWrap.classList.remove('hidden');
+      notesPre.textContent = notes || 'Không có ghi chú phát hành.';
+      if (relUrl) {
+        releaseLink.href = relUrl;
+        releaseLink.classList.remove('hidden');
+      } else {
+        releaseLink.classList.add('hidden');
+      }
+    } else {
+      notesWrap.classList.add('hidden');
+    }
+  }
+
+  async function loadUpdatesStatus() {
+    populateHourSelect();
+    try {
+      const data = await apiJson('/api/admin/updates/status');
+      state.updatesLoaded = true;
+      renderUpdatesStatus(data);
+    } catch (err) {
+      if (err.status !== 401) {
+        showToast(`Không thể tải trạng thái cập nhật: ${err.message}`, 'error');
+      }
+    }
+  }
+
+  async function checkUpdates(triggerBtn) {
+    setButtonLoading(triggerBtn, true, 'Đang kiểm tra...');
+    try {
+      const data = await apiJson('/api/admin/updates/check', { method: 'POST' });
+      renderUpdatesStatus(data);
+      if (data && (data.ytdlp_update_available || data.app_update_available)) {
+        showToast('Phát hiện phiên bản cập nhật mới!', 'warning');
+      } else {
+        showToast('Mọi thành phần đều đang ở phiên bản mới nhất.', 'success');
+      }
+    } catch (err) {
+      showToast(`Kiểm tra cập nhật thất bại: ${err.message}`, 'error');
+    } finally {
+      setButtonLoading(triggerBtn, false);
+    }
+  }
+
+  function pollHealthAndReload(titleText, msgText, expectedVersion = '') {
+    const overlay = $('restart-overlay');
+    const titleEl = $('restart-overlay-title');
+    const msgEl = $('restart-overlay-msg');
+    const statusEl = $('restart-overlay-status');
+
+    titleEl.textContent = titleText;
+    msgEl.textContent = msgText;
+    statusEl.textContent = 'Đang chờ máy chủ khởi động lại...';
+    overlay.classList.remove('hidden');
+
+    let attempts = 0;
+    let sawRestartOrDown = false;
+
+    const tick = async () => {
+      attempts++;
+      statusEl.textContent = `Kiểm tra /health (lần ${attempts}/${HEALTH_POLL_MAX_ATTEMPTS})...`;
+      try {
+        const res = await fetch('/health', { cache: 'no-store', credentials: 'same-origin' });
+        if (res.ok) {
+          let health = null;
+          try { health = await res.json(); } catch {}
+          const normVer = (v) => String(v || '').trim().replace(/^v/i, '');
+          const newVer = normVer(health && health.version);
+          const versionChanged = expectedVersion && newVer && newVer === normVer(expectedVersion);
+          const differentFromOld = newVer && state.currentAppVersion && newVer !== normVer(state.currentAppVersion);
+
+          if (sawRestartOrDown || versionChanged || differentFromOld || attempts >= 4) {
+            statusEl.textContent = 'Máy chủ đã sẵn sàng! Đang tải lại trang...';
+            window.setTimeout(() => window.location.reload(), 600);
+            return;
+          }
+        } else {
+          sawRestartOrDown = true;
+        }
+      } catch {
+        sawRestartOrDown = true;
+      }
+
+      if (attempts >= HEALTH_POLL_MAX_ATTEMPTS) {
+        statusEl.textContent = 'Chưa nhận phản hồi sau 2 phút. Hãy thử tải lại trang thủ công.';
+        return;
+      }
+      window.setTimeout(tick, HEALTH_POLL_INTERVAL_MS);
+    };
+
+    window.setTimeout(tick, 1800);
+  }
+
+  function bindUpdates() {
+    populateHourSelect();
+
+    $('btn-check-ytdlp').addEventListener('click', (e) => checkUpdates(e.currentTarget));
+    $('btn-check-app').addEventListener('click', (e) => checkUpdates(e.currentTarget));
+
+    $('btn-update-ytdlp').addEventListener('click', async () => {
+      const btn = $('btn-update-ytdlp');
+      const resultEl = $('ytdlp-update-result');
+      setButtonLoading(btn, true, 'Đang cập nhật...');
+      setAlert(resultEl, '');
+
+      try {
+        const res = await apiJson('/api/admin/updates/ytdlp', { method: 'POST' });
+        if (res && res.ok) {
+          const msg = `Cập nhật yt-dlp thành công: ${res.old_version || '?'} → ${res.new_version || 'mới nhất'}.`;
+          setAlert(resultEl, msg, 'success');
+          showToast(msg, 'success');
+          loadUpdatesStatus();
+          loadDashboard({ silent: true });
+        } else {
+          const msg = `Cập nhật yt-dlp thất bại: ${(res && res.error) || 'Không rõ lỗi'}`;
+          setAlert(resultEl, msg, 'danger');
+          showToast(msg, 'error');
+        }
+      } catch (err) {
+        setAlert(resultEl, `Lỗi cập nhật yt-dlp: ${err.message}`, 'danger');
+        showToast(`Lỗi cập nhật yt-dlp: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(btn, false);
+      }
+    });
+
+    $('btn-save-auto-ytdlp').addEventListener('click', async () => {
+      const btn = $('btn-save-auto-ytdlp');
+      const autoUpdate = $('upd-auto-ytdlp').checked;
+      const autoHour = Number($('upd-auto-hour').value) || 0;
+      setButtonLoading(btn, true, 'Đang lưu...');
+      try {
+        await apiJson('/api/admin/settings', {
+          method: 'POST',
+          body: {
+            auto_update_ytdlp: autoUpdate,
+            auto_update_hour: autoHour,
+          },
+        });
+        showToast('Đã lưu lịch tự cập nhật yt-dlp.', 'success');
+      } catch (err) {
+        showToast(`Lưu lịch thất bại: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(btn, false);
+      }
+    });
+
+    $('btn-update-app').addEventListener('click', async () => {
+      const targetVer = $('upd-app-latest').textContent || 'mới nhất';
+      const ok = await confirmDialog({
+        title: 'Cập nhật mã nguồn App',
+        message: `Hệ thống sẽ tải phiên bản ${targetVer}, thay thế tệp thực thi và tự khởi động lại. Các luồng đang phát sẽ tạm ngắt trong vài giây. Tiếp tục?`,
+        okText: 'Cập nhật ngay',
+        okClass: 'btn--primary',
+      });
+      if (!ok) return;
+
+      const btn = $('btn-update-app');
+      const resultEl = $('app-update-result');
+      setButtonLoading(btn, true, 'Đang cập nhật...');
+      setAlert(resultEl, '');
+
+      try {
+        const res = await apiJson('/api/admin/updates/app', { method: 'POST' });
+        if (res && res.ok) {
+          if (res.restarting) {
+            pollHealthAndReload(
+              'Đang cập nhật & khởi động lại...',
+              `Đang áp dụng phiên bản ${res.target_version || targetVer}. Trang sẽ tự tải lại khi máy chủ hoạt động trở lại.`,
+              res.target_version || ''
+            );
+          } else {
+            setAlert(resultEl, `Đã cập nhật lên ${res.target_version || targetVer}.`, 'success');
+            showToast('Cập nhật App hoàn tất!', 'success');
+            loadUpdatesStatus();
+          }
+        } else {
+          const msg = `Cập nhật App thất bại: ${(res && res.error) || 'Không rõ lỗi'}`;
+          setAlert(resultEl, msg, 'danger');
+          showToast(msg, 'error');
+        }
+      } catch (err) {
+        setAlert(resultEl, `Lỗi cập nhật App: ${err.message}`, 'danger');
+        showToast(`Lỗi cập nhật App: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(btn, false);
+      }
+    });
+
+    $('btn-rollback-app').addEventListener('click', async () => {
+      const ok = await confirmDialog({
+        title: 'Khôi phục phiên bản trước (Rollback)',
+        message: 'Máy chủ sẽ quay về phiên bản đã sao lưu trước đó và tự khởi động lại. Tiếp tục?',
+        okText: 'Khôi phục ngay',
+        okClass: 'btn--danger',
+      });
+      if (!ok) return;
+
+      const btn = $('btn-rollback-app');
+      const resultEl = $('app-update-result');
+      setButtonLoading(btn, true, 'Đang khôi phục...');
+      setAlert(resultEl, '');
+
+      try {
+        const res = await apiJson('/api/admin/updates/rollback', { method: 'POST' });
+        if (res && res.ok) {
+          if (res.restarting) {
+            pollHealthAndReload(
+              'Đang khôi phục phiên bản trước...',
+              'Máy chủ đang khởi động lại với bản trước đó. Trang sẽ tự tải lại khi sẵn sàng.'
+            );
+          } else {
+            setAlert(resultEl, 'Đã khôi phục phiên bản trước.', 'success');
+            showToast('Rollback thành công!', 'success');
+            loadUpdatesStatus();
+          }
+        } else {
+          const msg = `Khôi phục thất bại: ${(res && res.error) || 'Không rõ lỗi'}`;
+          setAlert(resultEl, msg, 'danger');
+          showToast(msg, 'error');
+        }
+      } catch (err) {
+        setAlert(resultEl, `Lỗi khôi phục: ${err.message}`, 'danger');
+        showToast(`Lỗi khôi phục: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(btn, false);
+      }
+    });
+  }
+
+  /* -------------------------------------------------------------------------- */
+  /* Tab 6: Settings & Security                                                 */
+  /* -------------------------------------------------------------------------- */
+
+  function renderSettings(s) {
+    if (!s) return;
+    $('set-bridge-key').value = s.bridge_key || '';
+    $('set-require-key-lan').checked = Boolean(s.require_key_on_lan);
+    $('set-max-streams').value = Number(s.max_concurrent_streams) || 6;
+    $('set-github-repo').value = s.github_repo || '';
+
+    state.customRadios = Array.isArray(s.custom_radios)
+      ? s.custom_radios.map((r) => ({
+          name: r.name || '',
+          url: r.url || '',
+          source: r.source || '',
+        }))
+      : [];
+    renderCustomRadiosEditor();
+  }
+
+  function syncCustomRadiosFromDom() {
+    const rows = document.querySelectorAll('.radio-editor-row[data-idx]');
+    const next = [];
+    rows.forEach((row) => {
+      next.push({
+        name: row.querySelector('[data-field="name"]').value.trim(),
+        url: row.querySelector('[data-field="url"]').value.trim(),
+        source: row.querySelector('[data-field="source"]').value.trim(),
+      });
+    });
+    state.customRadios = next;
+  }
+
+  function renderCustomRadiosEditor() {
+    const list = $('custom-radios-list');
+    if (state.customRadios.length === 0) {
+      list.innerHTML = '<div class="empty-state" style="padding:18px;">Chưa có đài Radio tùy chỉnh nào. Bấm <strong>+ Thêm đài</strong> để thêm mới.</div>';
+      return;
+    }
+
+    list.innerHTML = state.customRadios.map((r, i) => `
+      <div class="radio-editor-row" data-idx="${i}">
+        <input type="text" class="input input--sm" data-field="name" placeholder="Tên đài (VD: VOV1)" value="${escapeHtml(r.name)}">
+        <input type="url" class="input input--sm mono" data-field="url" placeholder="https://.../stream.m3u8" value="${escapeHtml(r.url)}">
+        <input type="text" class="input input--sm" data-field="source" placeholder="Nguồn (tùy chọn)" value="${escapeHtml(r.source)}">
+        <button type="button" class="btn btn--danger-soft btn--sm" data-remove-radio="${i}" aria-label="Xóa đài">Xóa</button>
+      </div>
+    `).join('');
+  }
+
+  async function loadSettings() {
+    try {
+      const s = await apiJson('/api/admin/settings');
+      state.settingsLoaded = true;
+      renderSettings(s);
+    } catch (err) {
+      if (err.status !== 401) {
+        showToast(`Không thể tải cài đặt: ${err.message}`, 'error');
+      }
+    }
+  }
+
+  function bindSettings() {
+    $('password-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const current_password = $('pw-current').value;
+      const new_password = $('pw-new').value;
+      const confirm = $('pw-confirm').value;
+      const btn = e.currentTarget.querySelector('button[type="submit"]');
+
+      if (!current_password || !new_password) {
+        showToast('Vui lòng nhập đầy đủ mật khẩu hiện tại và mật khẩu mới.', 'warning');
+        return;
+      }
+      if (new_password.length < 6) {
+        showToast('Mật khẩu mới phải có tối thiểu 6 ký tự.', 'warning');
+        return;
+      }
+      if (new_password !== confirm) {
+        showToast('Mật khẩu mới xác nhận không khớp.', 'warning');
+        return;
+      }
+
+      setButtonLoading(btn, true, 'Đang đổi...');
+      try {
+        await apiJson('/api/admin/auth/password', {
+          method: 'POST',
+          body: { current_password, new_password },
+          ignoreAuthRedirect: true,
+        });
+        $('pw-current').value = '';
+        $('pw-new').value = '';
+        $('pw-confirm').value = '';
+        showToast('Đã đổi mật khẩu quản trị thành công!', 'success');
+      } catch (err) {
+        showToast(`Đổi mật khẩu thất bại: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(btn, false);
+      }
+    });
+
+    $('btn-rotate-key').addEventListener('click', async () => {
+      const ok = await confirmDialog({
+        title: 'Tạo lại mã bảo vệ (bridge_key)',
+        message: 'Mã cũ sẽ bị vô hiệu hóa ngay lập tức. Tất cả loa/robot đang kết nối qua Internet sẽ cần cập nhật lại đường dẫn mới. Bạn có chắc muốn tiếp tục?',
+        okText: 'Tạo mã mới',
+        okClass: 'btn--danger',
+      });
+      if (!ok) return;
+
+      const btn = $('btn-rotate-key');
+      setButtonLoading(btn, true, 'Đang tạo...');
+      try {
+        const updated = await apiJson('/api/admin/settings', {
+          method: 'POST',
+          body: { rotate_bridge_key: true },
+        });
+        renderSettings(updated);
+        $('set-bridge-key').type = 'text';
+        showToast('Đã tạo mã bridge_key mới! Hãy cập nhật lại cho thiết bị.', 'success');
+        loadDashboard({ silent: true });
+      } catch (err) {
+        showToast(`Không thể tạo lại mã: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(btn, false);
+      }
+    });
+
+    $('settings-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const maxStreams = Number($('set-max-streams').value);
+      if (!Number.isInteger(maxStreams) || maxStreams < 1 || maxStreams > 32) {
+        showToast('Số luồng đồng thời phải từ 1 đến 32.', 'warning');
+        return;
+      }
+
+      const btn = e.currentTarget.querySelector('button[type="submit"]');
+      setButtonLoading(btn, true, 'Đang lưu...');
+      try {
+        const updated = await apiJson('/api/admin/settings', {
+          method: 'POST',
+          body: {
+            require_key_on_lan: $('set-require-key-lan').checked,
+            max_concurrent_streams: maxStreams,
+            github_repo: $('set-github-repo').value.trim(),
+          },
+        });
+        renderSettings(updated);
+        showToast('Đã lưu cấu hình máy chủ!', 'success');
+        loadDashboard({ silent: true });
+      } catch (err) {
+        showToast(`Lưu cấu hình thất bại: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(btn, false);
+      }
+    });
+
+    $('btn-add-radio').addEventListener('click', () => {
+      syncCustomRadiosFromDom();
+      state.customRadios.push({ name: '', url: '', source: '' });
+      renderCustomRadiosEditor();
+    });
+
+    $('custom-radios-list').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-remove-radio]');
+      if (!btn) return;
+      syncCustomRadiosFromDom();
+      const idx = Number(btn.dataset.removeRadio);
+      if (Number.isInteger(idx) && idx >= 0 && idx < state.customRadios.length) {
+        state.customRadios.splice(idx, 1);
+        renderCustomRadiosEditor();
+      }
+    });
+
+    $('btn-save-radios').addEventListener('click', async () => {
+      syncCustomRadiosFromDom();
+      const cleaned = [];
+      for (const r of state.customRadios) {
+        if (!r.name && !r.url) continue;
+        if (!r.name || !r.url) {
+          showToast('Mỗi đài Radio cần nhập đầy đủ Tên và URL.', 'warning');
+          return;
+        }
+        if (!safeUrl(r.url, false)) {
+          showToast(`URL đài "${r.name}" phải bắt đầu bằng http:// hoặc https://`, 'warning');
+          return;
+        }
+        cleaned.push({
+          name: r.name,
+          url: r.url,
+          source: r.source || 'Custom',
+        });
+      }
+
+      const btn = $('btn-save-radios');
+      setButtonLoading(btn, true, 'Đang lưu...');
+      try {
+        const updated = await apiJson('/api/admin/settings', {
+          method: 'POST',
+          body: { custom_radios: cleaned },
+        });
+        renderSettings(updated);
+        state.radioLoaded = false;
+        showToast('Đã lưu danh sách đài Radio tùy chỉnh!', 'success');
+      } catch (err) {
+        showToast(`Lưu Radio thất bại: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(btn, false);
+      }
+    });
+  }
+
+  /* -------------------------------------------------------------------------- */
+  /* Bootstrap                                                                  */
+  /* -------------------------------------------------------------------------- */
+
+  document.addEventListener('DOMContentLoaded', () => {
+    bindModals();
+    bindAuth();
+    bindNavigation();
+    bindOverview();
+    bindYouTube();
+    bindLibrary();
+    bindCookies();
+    bindUpdates();
+    bindSettings();
+    initAuth();
+  });
+})();

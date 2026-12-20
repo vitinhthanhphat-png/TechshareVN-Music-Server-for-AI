@@ -1,0 +1,1080 @@
+package api
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/auth"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/config"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/library"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/loghub"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/media"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/radio"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/security"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/updater"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/ytdlp"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/web"
+)
+
+const maxCookiesBytes = 5 << 20 // 5 MB
+
+type ctxKey string
+
+const (
+	ctxKeyPrefix  ctxKey = "bridge_prefix"
+	ctxKeyHasKey  ctxKey = "has_valid_bridge_key"
+)
+
+// Server wires all HTTP routes for the public API, Web Admin UI, and Admin API.
+type Server struct {
+	store     *config.Store
+	authMgr   *auth.Manager
+	log       *loghub.Hub
+	ytdlpMgr  *ytdlp.Manager
+	streamer  *media.Streamer
+	lib       *library.Library
+	radioSvc  *radio.Service
+	updater   *updater.Updater
+	ffmpegBin string
+	ffmpegOK  bool
+	port      int
+	startedAt time.Time
+	mux       *http.ServeMux
+}
+
+// NewServer creates and configures the HTTP API Server.
+func NewServer(
+	store *config.Store,
+	authMgr *auth.Manager,
+	log *loghub.Hub,
+	ytdlpMgr *ytdlp.Manager,
+	streamer *media.Streamer,
+	lib *library.Library,
+	radioSvc *radio.Service,
+	upd *updater.Updater,
+	ffmpegBin string,
+	port int,
+) *Server {
+	s := &Server{
+		store:     store,
+		authMgr:   authMgr,
+		log:       log,
+		ytdlpMgr:  ytdlpMgr,
+		streamer:  streamer,
+		lib:       lib,
+		radioSvc:  radioSvc,
+		updater:   upd,
+		ffmpegBin: ffmpegBin,
+		ffmpegOK:  media.CheckFFmpeg(ffmpegBin),
+		port:      port,
+		startedAt: time.Now(),
+		mux:       http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+// Handler returns the root http.Handler with /k/<key>/ prefix stripping.
+func (s *Server) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		if strings.HasPrefix(path, "/k/") {
+			rest := path[3:]
+			key, tail, hasSlash := strings.Cut(rest, "/")
+			bridgeKey := s.store.Get().BridgeKey
+			if key == "" || subtle.ConstantTimeCompare([]byte(key), []byte(bridgeKey)) != 1 {
+				s.log.Warn("forbidden (invalid bridge key) from %s", auth.ClientIP(r))
+				setCORSHeaders(w)
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+				return
+			}
+			prefix := "/k/" + key
+			r2 := r.Clone(context.WithValue(
+				context.WithValue(r.Context(), ctxKeyPrefix, prefix),
+				ctxKeyHasKey, true,
+			))
+			if hasSlash {
+				r2.URL.Path = "/" + tail
+			} else {
+				r2.URL.Path = "/"
+			}
+			r2.URL.RawPath = ""
+			s.mux.ServeHTTP(w, r2)
+			return
+		}
+		s.mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) registerRoutes() {
+	// Public Music & Video API
+	s.mux.HandleFunc("/health", s.public(s.handleHealth))
+	s.mux.HandleFunc("/search", s.public(s.handleSearch))
+	s.mux.HandleFunc("/related", s.public(s.handleRelated))
+	s.mux.HandleFunc("/stream_pcm", s.public(s.handleStreamPCM))
+	s.mux.HandleFunc("/stream.mp3", s.public(s.handleStreamAudio))
+	s.mux.HandleFunc("/proxy.mp3", s.public(s.handleStreamAudio))
+	s.mux.HandleFunc("/stream.mp4", s.public(s.handleStreamVideo))
+	s.mux.HandleFunc("/library", s.public(s.handleLibrarySearch))
+	s.mux.HandleFunc("/library/find", s.public(s.handleLibraryFind))
+	s.mux.HandleFunc("/library/stream", s.public(s.handleLibraryStream))
+	s.mux.HandleFunc("/radio", s.public(s.handleRadio))
+
+	// Web Admin UI
+	s.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/admin", http.StatusFound)
+	})
+	s.mux.HandleFunc("GET /admin", s.handleAdminIndex)
+	s.mux.HandleFunc("GET /admin/", s.handleAdminIndex)
+	s.mux.HandleFunc("GET /admin/assets/{file}", s.handleAdminAsset)
+
+	// Web Admin Auth API (unauthenticated endpoints)
+	s.mux.HandleFunc("GET /api/admin/auth/status", s.adminNoAuth(s.handleAuthStatus))
+	s.mux.HandleFunc("POST /api/admin/auth/setup", s.adminNoAuth(s.handleAuthSetup))
+	s.mux.HandleFunc("POST /api/admin/auth/login", s.adminNoAuth(s.handleAuthLogin))
+	s.mux.HandleFunc("POST /api/admin/auth/logout", s.adminNoAuth(s.handleAuthLogout))
+
+	// Web Admin API (session cookie required)
+	s.mux.HandleFunc("POST /api/admin/auth/password", s.adminAuth(s.handleAuthPassword))
+	s.mux.HandleFunc("GET /api/admin/dashboard", s.adminAuth(s.handleDashboard))
+	s.mux.HandleFunc("GET /api/admin/logs", s.adminAuth(s.handleLogsSSE))
+	s.mux.HandleFunc("GET /api/admin/music", s.adminAuth(s.handleAdminMusicList))
+	s.mux.HandleFunc("POST /api/admin/music/upload", s.adminAuth(s.handleAdminMusicUpload))
+	s.mux.HandleFunc("POST /api/admin/music/rename", s.adminAuth(s.handleAdminMusicRename))
+	s.mux.HandleFunc("DELETE /api/admin/music", s.adminAuth(s.handleAdminMusicDelete))
+	s.mux.HandleFunc("GET /api/admin/cookies", s.adminAuth(s.handleAdminCookiesGet))
+	s.mux.HandleFunc("POST /api/admin/cookies", s.adminAuth(s.handleAdminCookiesSave))
+	s.mux.HandleFunc("POST /api/admin/cookies/test", s.adminAuth(s.handleAdminCookiesTest))
+	s.mux.HandleFunc("DELETE /api/admin/cookies", s.adminAuth(s.handleAdminCookiesDelete))
+	s.mux.HandleFunc("GET /api/admin/updates/status", s.adminAuth(s.handleAdminUpdatesStatus))
+	s.mux.HandleFunc("POST /api/admin/updates/check", s.adminAuth(s.handleAdminUpdatesCheck))
+	s.mux.HandleFunc("POST /api/admin/updates/ytdlp", s.adminAuth(s.handleAdminUpdatesYtDlp))
+	s.mux.HandleFunc("POST /api/admin/updates/app", s.adminAuth(s.handleAdminUpdatesApp))
+	s.mux.HandleFunc("POST /api/admin/updates/rollback", s.adminAuth(s.handleAdminUpdatesRollback))
+	s.mux.HandleFunc("GET /api/admin/settings", s.adminAuth(s.handleAdminSettingsGet))
+	s.mux.HandleFunc("POST /api/admin/settings", s.adminAuth(s.handleAdminSettingsSave))
+}
+
+func (s *Server) public(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		setCORSHeaders(w)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !s.checkBridgeAccess(r) {
+			s.log.Warn("forbidden (missing/invalid key) from %s on %s", auth.ClientIP(r), r.URL.Path)
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) checkBridgeAccess(r *http.Request) bool {
+	if hasKey, _ := r.Context().Value(ctxKeyHasKey).(bool); hasKey {
+		return true
+	}
+	if s.authMgr.IsAuthenticated(r) {
+		return true
+	}
+	cfg := s.store.Get()
+	if !cfg.RequireKeyOnLAN && !isExternalRequest(r) {
+		return true
+	}
+	return false
+}
+
+func (s *Server) adminNoAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		setAdminSecurityHeaders(w)
+		next(w, r)
+	}
+}
+
+func (s *Server) adminAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		setAdminSecurityHeaders(w)
+		if !s.authMgr.IsAuthenticated(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+// ===================== Public Music & Video Handlers =====================
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"deno":           s.ytdlpMgr.HasDeno(),
+		"version":        config.AppVersion,
+		"ytdlp_version":  s.ytdlpMgr.Version(),
+		"active_streams": s.streamer.Active(),
+	})
+}
+
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeJSON(w, http.StatusOK, []ytdlp.SearchItem{})
+		return
+	}
+	n := parseClampedInt(r.URL.Query().Get("n"), 20, 1, 30)
+	s.log.Info("search: %s (n=%d)", q, n)
+	items, err := s.ytdlpMgr.Search(r.Context(), q, n)
+	if err != nil {
+		s.log.Error("search error: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) handleRelated(w http.ResponseWriter, r *http.Request) {
+	vid := strings.TrimSpace(r.URL.Query().Get("id"))
+	if !security.ValidYouTubeID(vid) {
+		writeJSON(w, http.StatusOK, []ytdlp.SearchItem{})
+		return
+	}
+	n := parseClampedInt(r.URL.Query().Get("n"), 25, 1, 50)
+	fallbackQ := strings.TrimSpace(r.URL.Query().Get("q"))
+
+	s.log.Info("related: %s (n=%d)", vid, n)
+	items, err := s.ytdlpMgr.Related(r.Context(), vid, n)
+	if err != nil {
+		s.log.Warn("related error for %s: %v", vid, err)
+		items = nil
+	}
+	if len(items) == 0 && fallbackQ != "" {
+		res, sErr := s.ytdlpMgr.Search(r.Context(), fallbackQ, n+1)
+		if sErr == nil {
+			filtered := make([]ytdlp.SearchItem, 0, n)
+			for _, it := range res {
+				if it.ID != vid && !it.Live {
+					filtered = append(filtered, it)
+					if len(filtered) >= n {
+						break
+					}
+				}
+			}
+			items = filtered
+		}
+	}
+	if items == nil {
+		items = []ytdlp.SearchItem{}
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func (s *Server) handleStreamPCM(w http.ResponseWriter, r *http.Request) {
+	song := strings.TrimSpace(r.URL.Query().Get("song") + " " + r.URL.Query().Get("artist"))
+	if song == "" {
+		writeJSON(w, http.StatusOK, map[string]string{
+			"title": "", "artist": "", "audio_url": "", "lyric_url": "",
+		})
+		return
+	}
+	res, err := s.ytdlpMgr.Search(r.Context(), song, 1)
+	if err != nil || len(res) == 0 {
+		writeJSON(w, http.StatusOK, map[string]string{
+			"title": song, "artist": "", "audio_url": "", "lyric_url": "",
+		})
+		return
+	}
+	item := res[0]
+	scheme := "http"
+	if auth.IsHTTPS(r) {
+		scheme = "https"
+	}
+	host := r.Host
+	if host == "" {
+		host = fmt.Sprintf("localhost:%d", s.port)
+	}
+	prefix, _ := r.Context().Value(ctxKeyPrefix).(string)
+	s.log.Info("voice stream_pcm: %s -> %s", song, item.Title)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"title":     item.Title,
+		"artist":    item.Channel,
+		"id":        item.ID,
+		"audio_url": fmt.Sprintf("%s://%s%s/stream.mp3?id=%s", scheme, host, prefix, url.QueryEscape(item.ID)),
+		"lyric_url": "",
+	})
+}
+
+func (s *Server) handleStreamAudio(w http.ResponseWriter, r *http.Request) {
+	vid := strings.TrimSpace(r.URL.Query().Get("id"))
+	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	if vid == "" && rawURL == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing id/url"})
+		return
+	}
+	if vid != "" && !security.ValidYouTubeID(vid) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad id"})
+		return
+	}
+	if err := s.streamer.StreamAudio(w, r, vid, rawURL); err != nil {
+		if errors.Is(err, media.ErrBusy) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+		if strings.Contains(err.Error(), "blocked") || strings.Contains(err.Error(), "only http") {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.log.Error("stream audio error: %v", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+	}
+}
+
+func (s *Server) handleStreamVideo(w http.ResponseWriter, r *http.Request) {
+	vid := strings.TrimSpace(r.URL.Query().Get("id"))
+	if !security.ValidYouTubeID(vid) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad id"})
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		q = "360"
+	}
+	if q != "360" && q != "480" && q != "720" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "q must be 360, 480, or 720"})
+		return
+	}
+	if err := s.streamer.StreamVideo(w, r, vid, q); err != nil {
+		if errors.Is(err, media.ErrBusy) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+		if strings.Contains(err.Error(), "blocked") {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.log.Error("stream video error: %v", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+	}
+}
+
+func (s *Server) handleLibrarySearch(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	n := parseClampedInt(r.URL.Query().Get("n"), 30, 1, 200)
+	writeJSON(w, http.StatusOK, s.lib.Search(q, n))
+}
+
+func (s *Server) handleLibraryFind(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	res := s.lib.Search(q, 1)
+	if len(res) == 0 {
+		writeJSON(w, http.StatusOK, map[string]string{
+			"title": "", "artist": "", "audio_url": "", "lyric_url": "",
+		})
+		return
+	}
+	it := res[0]
+	s.log.Info("library find: %s -> %s", q, it.ID)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"title":     it.Title,
+		"artist":    it.Channel,
+		"lyric_url": "",
+		"audio_url": "/library/stream?f=" + url.QueryEscape(it.ID),
+	})
+}
+
+func (s *Server) handleLibraryStream(w http.ResponseWriter, r *http.Request) {
+	rel := r.URL.Query().Get("f")
+	if err := s.lib.StreamFile(w, r, rel, s.ffmpegBin); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+	}
+}
+
+func (s *Server) handleRadio(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	writeJSON(w, http.StatusOK, s.radioSvc.Search(r.Context(), q))
+}
+
+// ===================== Web Admin UI Handlers =====================
+
+func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
+	data, err := web.Assets.ReadFile("index.html")
+	if err != nil {
+		http.Error(w, "admin UI missing", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleAdminAsset(w http.ResponseWriter, r *http.Request) {
+	file := r.PathValue("file")
+	var ctype string
+	switch file {
+	case "style.css":
+		ctype = "text/css; charset=utf-8"
+	case "app.js":
+		ctype = "application/javascript; charset=utf-8"
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	data, err := web.Assets.ReadFile(file)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "public, max-age=300")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+// ===================== Web Admin Auth Handlers =====================
+
+func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	cfg := s.store.Get()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"configured":    cfg.AdminPassHash != "",
+		"authenticated": s.authMgr.IsAuthenticated(r),
+		"app_name":      config.AppName,
+		"version":       config.AppVersion,
+	})
+}
+
+func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
+	if s.store.Get().AdminPassHash != "" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "admin password already configured"})
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	if len(body.Password) < 6 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "password must be at least 6 characters"})
+		return
+	}
+	hashed, err := auth.HashPassword(body.Password)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	err = s.store.Update(func(cfg *config.Settings) error {
+		if cfg.AdminPassHash != "" {
+			return errors.New("already configured")
+		}
+		cfg.AdminPassHash = hashed
+		return nil
+	})
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.authMgr.SetSessionCookie(w, r); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	s.log.Info("admin password configured from %s", auth.ClientIP(r))
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	ip := auth.ClientIP(r)
+	if !s.authMgr.AllowLogin(ip) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many failed login attempts, please wait 60 seconds"})
+		return
+	}
+	cfg := s.store.Get()
+	if cfg.AdminPassHash == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "admin password not configured"})
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	if !auth.VerifyPassword(body.Password, cfg.AdminPassHash) {
+		s.authMgr.RecordFailure(ip)
+		s.log.Warn("failed admin login from %s", ip)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid password"})
+		return
+	}
+	s.authMgr.RecordSuccess(ip)
+	if err := s.authMgr.SetSessionCookie(w, r); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	s.log.Info("admin logged in from %s", ip)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	s.authMgr.ClearSessionCookie(w, r)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	cfg := s.store.Get()
+	if !auth.VerifyPassword(body.CurrentPassword, cfg.AdminPassHash) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "current password is incorrect"})
+		return
+	}
+	if len(body.NewPassword) < 6 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "new password must be at least 6 characters"})
+		return
+	}
+	hashed, err := auth.HashPassword(body.NewPassword)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	newSecret, err := config.GenerateSessionSecret()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.store.Update(func(st *config.Settings) error {
+		st.AdminPassHash = hashed
+		st.SessionSecret = newSecret
+		return nil
+	}); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.authMgr.SetSessionCookie(w, r)
+	s.log.Info("admin password updated from %s", auth.ClientIP(r))
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// ===================== Web Admin Dashboard & Logs =====================
+
+func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	cfg := s.store.Get()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	musicCount, musicBytes := s.lib.Stats()
+	cookies := s.store.CookiesInfo()
+
+	lanIP := detectLANIP()
+	lanURL := fmt.Sprintf("http://%s:%d", lanIP, s.port)
+	extTemplate := fmt.Sprintf("https://<your-domain>/k/%s", cfg.BridgeKey)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"app_name":              config.AppName,
+		"version":               config.AppVersion,
+		"arch":                  runtime.GOARCH,
+		"go_version":            runtime.Version(),
+		"ytdlp_version":         s.ytdlpMgr.Version(),
+		"ffmpeg_ok":             s.ffmpegOK,
+		"deno_ok":               s.ytdlpMgr.HasDeno(),
+		"cookies_active":        cookies.Exists,
+		"uptime_sec":            int64(time.Since(s.startedAt).Seconds()),
+		"mem_alloc_mb":          float64(ms.Alloc) / (1024 * 1024),
+		"mem_sys_mb":            float64(ms.Sys) / (1024 * 1024),
+		"active_streams":        s.streamer.Active(),
+		"max_streams":           s.streamer.MaxStreams(),
+		"music_count":           musicCount,
+		"music_bytes":           musicBytes,
+		"bridge_key":            cfg.BridgeKey,
+		"require_key_on_lan":    cfg.RequireKeyOnLAN,
+		"github_repo":           cfg.GitHubRepo,
+		"has_previous":          s.updater.HasPrevious(),
+		"lan_url":               lanURL,
+		"external_url_template": extTemplate,
+	})
+}
+
+func (s *Server) handleLogsSSE(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	writeEntry := func(entry loghub.Entry) {
+		b, err := json.Marshal(entry)
+		if err != nil {
+			return
+		}
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+	}
+
+	for _, entry := range s.log.Recent() {
+		writeEntry(entry)
+	}
+	flusher.Flush()
+
+	ch, cancel := s.log.Subscribe()
+	defer cancel()
+
+	ping := time.NewTicker(25 * time.Second)
+	defer ping.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case entry, open := <-ch:
+			if !open {
+				return
+			}
+			writeEntry(entry)
+			flusher.Flush()
+		case <-ping.C:
+			_, _ = w.Write([]byte(": keepalive\n\n"))
+			flusher.Flush()
+		}
+	}
+}
+
+// ===================== Web Admin Music Handlers =====================
+
+func (s *Server) handleAdminMusicList(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	writeJSON(w, http.StatusOK, s.lib.ListDetailed(q))
+}
+
+func (s *Server) handleAdminMusicUpload(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, library.MaxUploadBytes*4+4<<20)
+	reader, err := r.MultipartReader()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected multipart/form-data upload"})
+		return
+	}
+
+	uploaded := []string{}
+	errs := []string{}
+	for {
+		part, partErr := reader.NextPart()
+		if errors.Is(partErr, io.EOF) {
+			break
+		}
+		if partErr != nil {
+			errs = append(errs, partErr.Error())
+			break
+		}
+		if part.FormName() != "files" && part.FormName() != "file" {
+			_ = part.Close()
+			continue
+		}
+		filename := part.FileName()
+		if filename == "" {
+			_ = part.Close()
+			continue
+		}
+		saved, saveErr := s.lib.SaveUpload(filename, part)
+		_ = part.Close()
+		if saveErr != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", filename, saveErr))
+		} else {
+			uploaded = append(uploaded, saved)
+			s.log.Info("uploaded music file: %s", saved)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"uploaded": uploaded,
+		"errors":   errs,
+	})
+}
+
+func (s *Server) handleAdminMusicRename(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID      string `json:"id"`
+		NewName string `json:"new_name"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	newID, err := s.lib.RenameFile(body.ID, body.NewName)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.log.Info("renamed music file: %s -> %s", body.ID, newID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": newID})
+}
+
+func (s *Server) handleAdminMusicDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing id"})
+		return
+	}
+	if err := s.lib.DeleteFile(id); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.log.Info("deleted music file: %s", id)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// ===================== Web Admin Cookies Handlers =====================
+
+func (s *Server) handleAdminCookiesGet(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.store.CookiesInfo())
+}
+
+func (s *Server) handleAdminCookiesSave(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxCookiesBytes+64*1024)
+	ct := r.Header.Get("Content-Type")
+	var data []byte
+	var err error
+
+	if strings.HasPrefix(strings.ToLower(ct), "multipart/form-data") {
+		if parseErr := r.ParseMultipartForm(maxCookiesBytes); parseErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid multipart upload"})
+			return
+		}
+		file, _, openErr := r.FormFile("file")
+		if openErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing file field"})
+			return
+		}
+		defer file.Close()
+		data, err = io.ReadAll(io.LimitReader(file, maxCookiesBytes+1))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read cookies file"})
+			return
+		}
+	} else {
+		var body struct {
+			Content string `json:"content"`
+		}
+		if decErr := decodeJSONBody(r, &body); decErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+			return
+		}
+		data = []byte(body.Content)
+	}
+
+	if int64(len(data)) > maxCookiesBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "cookies.txt exceeds 5 MB limit"})
+		return
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cookies content is empty"})
+		return
+	}
+
+	info, err := s.store.WriteCookies(data)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	s.ytdlpMgr.ClearResolveCaches()
+	s.log.Info("updated cookies.txt (%d bytes, mode 0600)", info.Size)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"size":       info.Size,
+		"updated_at": info.UpdatedAt,
+	})
+}
+
+func (s *Server) handleAdminCookiesTest(w http.ResponseWriter, r *http.Request) {
+	res, err := s.ytdlpMgr.TestCookies(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusOK, ytdlp.CookieTestResult{
+			OK:          false,
+			CookiesUsed: s.store.CookiesInfo().Exists,
+			Error:       err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAdminCookiesDelete(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteCookies(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	s.ytdlpMgr.ClearResolveCaches()
+	s.log.Info("deleted cookies.txt")
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// ===================== Web Admin Updates Handlers =====================
+
+func (s *Server) handleAdminUpdatesStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.updater.Status())
+}
+
+func (s *Server) handleAdminUpdatesCheck(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.updater.CheckAll(r.Context()))
+}
+
+func (s *Server) handleAdminUpdatesYtDlp(w http.ResponseWriter, r *http.Request) {
+	res := s.updater.UpdateYtDlp(r.Context())
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAdminUpdatesApp(w http.ResponseWriter, r *http.Request) {
+	repo := s.store.Get().GitHubRepo
+	res := s.updater.ApplyAppUpdate(r.Context(), repo)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAdminUpdatesRollback(w http.ResponseWriter, r *http.Request) {
+	res := s.updater.TriggerRollback()
+	writeJSON(w, http.StatusOK, res)
+}
+
+// ===================== Web Admin Settings Handlers =====================
+
+func (s *Server) handleAdminSettingsGet(w http.ResponseWriter, r *http.Request) {
+	cfg := s.store.Get()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bridge_key":             cfg.BridgeKey,
+		"require_key_on_lan":     cfg.RequireKeyOnLAN,
+		"max_concurrent_streams": cfg.MaxConcurrentStreams,
+		"github_repo":            cfg.GitHubRepo,
+		"auto_update_ytdlp":      cfg.AutoUpdateYtDlp,
+		"auto_update_hour":       cfg.AutoUpdateHour,
+		"custom_radios":          cfg.CustomRadios,
+	})
+}
+
+func (s *Server) handleAdminSettingsSave(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		RequireKeyOnLAN      *bool                 `json:"require_key_on_lan"`
+		MaxConcurrentStreams *int                  `json:"max_concurrent_streams"`
+		GitHubRepo           *string               `json:"github_repo"`
+		AutoUpdateYtDlp      *bool                 `json:"auto_update_ytdlp"`
+		AutoUpdateHour       *int                  `json:"auto_update_hour"`
+		CustomRadios         []config.RadioStation `json:"custom_radios"`
+		RotateBridgeKey      bool                  `json:"rotate_bridge_key"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+
+	if body.GitHubRepo != nil {
+		repo := strings.TrimSpace(*body.GitHubRepo)
+		if !security.ValidGitHubRepo(repo) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid github_repo format (expected owner/repo)"})
+			return
+		}
+	}
+	if body.AutoUpdateHour != nil && (*body.AutoUpdateHour < 0 || *body.AutoUpdateHour > 23) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "auto_update_hour must be between 0 and 23"})
+		return
+	}
+	if body.CustomRadios != nil {
+		for _, cr := range body.CustomRadios {
+			if strings.TrimSpace(cr.URL) == "" {
+				continue
+			}
+			if _, err := security.ValidateScheme(cr.URL); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid custom radio URL %q: %v", cr.URL, err)})
+				return
+			}
+		}
+	}
+
+	var rotatedKey string
+	if body.RotateBridgeKey {
+		var err error
+		rotatedKey, err = config.GenerateBridgeKey()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+
+	err := s.store.Update(func(cfg *config.Settings) error {
+		if body.RequireKeyOnLAN != nil {
+			cfg.RequireKeyOnLAN = *body.RequireKeyOnLAN
+		}
+		if body.MaxConcurrentStreams != nil {
+			cfg.MaxConcurrentStreams = config.ClampStreams(*body.MaxConcurrentStreams)
+		}
+		if body.GitHubRepo != nil {
+			cfg.GitHubRepo = strings.TrimSpace(*body.GitHubRepo)
+		}
+		if body.AutoUpdateYtDlp != nil {
+			cfg.AutoUpdateYtDlp = *body.AutoUpdateYtDlp
+		}
+		if body.AutoUpdateHour != nil {
+			cfg.AutoUpdateHour = *body.AutoUpdateHour
+		}
+		if body.CustomRadios != nil {
+			cleaned := make([]config.RadioStation, 0, len(body.CustomRadios))
+			for _, cr := range body.CustomRadios {
+				u := strings.TrimSpace(cr.URL)
+				if u == "" {
+					continue
+				}
+				src := strings.TrimSpace(cr.Source)
+				if src == "" {
+					src = "Custom"
+				}
+				cleaned = append(cleaned, config.RadioStation{
+					Name:   strings.TrimSpace(cr.Name),
+					URL:    u,
+					Source: src,
+				})
+			}
+			cfg.CustomRadios = cleaned
+		}
+		if rotatedKey != "" {
+			cfg.BridgeKey = rotatedKey
+		}
+		return nil
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	cfg := s.store.Get()
+	s.streamer.Resize(cfg.MaxConcurrentStreams)
+	s.log.Info("settings updated by admin")
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"bridge_key":             cfg.BridgeKey,
+		"require_key_on_lan":     cfg.RequireKeyOnLAN,
+		"max_concurrent_streams": cfg.MaxConcurrentStreams,
+		"github_repo":            cfg.GitHubRepo,
+		"auto_update_ytdlp":      cfg.AutoUpdateYtDlp,
+		"auto_update_hour":       cfg.AutoUpdateHour,
+		"custom_radios":          cfg.CustomRadios,
+	})
+}
+
+// ===================== Helpers =====================
+
+func setCORSHeaders(w http.ResponseWriter) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Headers", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+}
+
+func setAdminSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Cache-Control", "no-store")
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(payload)
+}
+
+func decodeJSONBody(r *http.Request, dst any) error {
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	return dec.Decode(dst)
+}
+
+func parseClampedInt(raw string, defVal, minVal, maxVal int) int {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return defVal
+	}
+	if n < minVal {
+		return minVal
+	}
+	if n > maxVal {
+		return maxVal
+	}
+	return n
+}
+
+func isExternalRequest(r *http.Request) bool {
+	if r.Header.Get("Cf-Connecting-Ip") != "" ||
+		r.Header.Get("X-Forwarded-For") != "" ||
+		r.Header.Get("Cf-Ray") != "" {
+		return true
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	addr, parseErr := netip.ParseAddr(host)
+	if parseErr != nil {
+		return true
+	}
+	addr = addr.Unmap()
+	return !(addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast())
+}
+
+func detectLANIP() string {
+	conn, err := net.DialTimeout("udp", "8.8.8.8:80", 200*time.Millisecond)
+	if err == nil {
+		defer conn.Close()
+		if udpAddr, ok := conn.LocalAddr().(*net.UDPAddr); ok && udpAddr.IP != nil {
+			return udpAddr.IP.String()
+		}
+	}
+	ifaces, err := net.Interfaces()
+	if err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			addrs, aErr := iface.Addrs()
+			if aErr != nil {
+				continue
+			}
+			for _, a := range addrs {
+				var ip net.IP
+				switch v := a.(type) {
+				case *net.IPNet:
+					ip = v.IP
+				case *net.IPAddr:
+					ip = v.IP
+				}
+				if ip != nil && ip.To4() != nil && !ip.IsLoopback() {
+					return ip.String()
+				}
+			}
+		}
+	}
+	return "127.0.0.1"
+}

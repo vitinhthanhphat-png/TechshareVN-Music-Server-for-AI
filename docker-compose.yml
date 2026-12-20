@@ -1,0 +1,25 @@
+services:
+  music-server:
+    container_name: techsharevn-music-server
+    build: .
+    # Hoặc dùng image build sẵn từ GHCR thay cho `build: .`:
+    # image: ghcr.io/vitinhthanhphat-png/techsharevn-music-server-for-ai:latest
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./data:/data
+      - ./music:/data/music
+    environment:
+      - TZ=Asia/Ho_Chi_Minh
+      - DATA_DIR=/data
+      - MUSIC_DIR=/data/music
+      - GITHUB_REPO=vitinhthanhphat-png/TechshareVN-Music-Server-for-AI
+      - MAX_STREAMS=6
+      # Tùy chọn: đặt mật khẩu quản trị Web Admin ngay khi khởi tạo
+      # - ADMIN_PASSWORD=change-this-strong-password
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
