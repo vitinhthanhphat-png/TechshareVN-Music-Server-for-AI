@@ -891,9 +891,6 @@ func (s *Streamer) streamAudioViaYtDlpPipe(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Content-Type", "audio/mpeg")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "close")
-	if resDuration > 0 {
-		w.Header().Set("X-Duration-Seconds", strconv.Itoa(resDuration))
-	}
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Headers", "*")
 	w.WriteHeader(http.StatusOK)
