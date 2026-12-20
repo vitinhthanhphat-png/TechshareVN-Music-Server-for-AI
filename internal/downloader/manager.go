@@ -304,8 +304,8 @@ func (m *Manager) ResolveJobFile(id string) (absPath, fileName, scope string, er
 		lib = m.musicLib
 		scope = "music"
 	}
-	abs, ok := lib.ResolveSafePath(j.FileRel)
-	if !ok {
+	abs, err := lib.SafePath(j.FileRel)
+	if err != nil {
 		return "", "", "", errors.New("downloaded file no longer exists")
 	}
 	name := j.FileName

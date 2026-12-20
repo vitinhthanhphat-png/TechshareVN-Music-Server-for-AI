@@ -1525,8 +1525,8 @@ func (s *Server) handleAdminVideosList(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAdminVideoStream(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimSpace(r.URL.Query().Get("f"))
-	absPath, ok := s.videoLib.ResolveSafePath(rel)
-	if !ok {
+	absPath, err := s.videoLib.SafePath(rel)
+	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "video not found"})
 		return
 	}
@@ -1544,7 +1544,7 @@ func (s *Server) handleAdminVideoRename(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 		return
 	}
-	newID, err := s.videoLib.Rename(body.ID, body.NewName)
+	newID, err := s.videoLib.RenameFile(body.ID, body.NewName)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -1559,7 +1559,7 @@ func (s *Server) handleAdminVideoDelete(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing id"})
 		return
 	}
-	if err := s.videoLib.Delete(id); err != nil {
+	if err := s.videoLib.DeleteFile(id); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1576,8 +1576,8 @@ func (s *Server) handleAdminMediaDownload(w http.ResponseWriter, r *http.Request
 	if scope == "video" {
 		lib = s.videoLib
 	}
-	absPath, ok := lib.ResolveSafePath(rel)
-	if !ok {
+	absPath, err := lib.SafePath(rel)
+	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "file not found"})
 		return
 	}

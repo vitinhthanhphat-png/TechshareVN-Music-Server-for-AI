@@ -1,6 +1,7 @@
 package downloader
 
 import (
+	"context"
 	"testing"
 )
 
@@ -53,7 +54,7 @@ func TestCancelAndClearCompleted(t *testing.T) {
 			"j2": {ID: "j2", Status: "done"},
 		},
 		order: []string{"j1", "j2"},
-		cancels: map[string]contextCancelMock{
+		cancels: map[string]context.CancelFunc{
 			"j1": func() { canceled = true },
 		},
 	}
@@ -73,5 +74,3 @@ func TestCancelAndClearCompleted(t *testing.T) {
 		t.Fatalf("expected empty job list after ClearCompleted")
 	}
 }
-
-type contextCancelMock = func()
