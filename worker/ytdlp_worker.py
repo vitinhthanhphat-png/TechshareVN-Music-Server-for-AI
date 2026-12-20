@@ -620,20 +620,55 @@ def _handle_inspect_formats(req):
     duration = int(info.get("duration") or 0)
     thumb = f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg" if _valid_vid(vid) else str(info.get("thumbnail") or "")
 
-    best_audio_bytes = 0
+    def _real_bytes(fmt):
+        return int(fmt.get("filesize") or fmt.get("filesize_approx") or 0)
+
+    def _codec_family(vcodec):
+        vc = str(vcodec or "").lower()
+        if vc.startswith("avc1") or vc.startswith("h264"):
+            return "h264"
+        if vc.startswith("vp09") or vc.startswith("vp9"):
+            return "vp9"
+        if vc.startswith("av01"):
+            return "av1"
+        return "other"
+
+    def _codec_rank(vcodec, max_h):
+        fam = _codec_family(vcodec)
+        if max_h <= 1250:
+            order = {"h264": 3, "vp9": 2, "av1": 1, "other": 0}
+        else:
+            order = {"vp9": 3, "av1": 2, "h264": 1, "other": 0}
+        return order.get(fam, 0)
+
     fmts = info.get("formats") or []
+    audio_fmts = []
     for f in fmts:
         if not isinstance(f, dict):
             continue
         if not (f.get("url") or f.get("manifest_url")):
             continue
         if f.get("acodec") and f.get("acodec") != "none" and (not f.get("vcodec") or f.get("vcodec") == "none"):
+            audio_fmts.append(f)
+
+    # Prefer exact filesize/filesize_approx of AAC/M4A audio over HLS peak BANDWIDTH estimates.
+    aac_exact = [_real_bytes(f) for f in audio_fmts if _real_bytes(f) > 0 and (str(f.get("acodec") or "").lower().startswith("mp4a") or str(f.get("ext") or "").lower() == "m4a")]
+    any_audio_exact = [_real_bytes(f) for f in audio_fmts if _real_bytes(f) > 0]
+    if aac_exact:
+        best_audio_bytes = max(aac_exact)
+    elif any_audio_exact:
+        best_audio_bytes = max(any_audio_exact)
+    else:
+        best_audio_bytes = 0
+        for f in audio_fmts:
             sz = _estimate_bytes(f, duration)
+            if str(f.get("protocol") or "").startswith("m3u8"):
+                sz = int(sz * 0.68)
             if sz > best_audio_bytes:
                 best_audio_bytes = sz
 
     def pick_tier(min_h, max_h):
-        best = None
+        candidates = []
         for f in fmts:
             if not isinstance(f, dict):
                 continue
@@ -645,13 +680,38 @@ def _handle_inspect_formats(req):
             h = int(f.get("height") or 0)
             if h < min_h or h > max_h:
                 continue
-            is_hls = 1 if str(f.get("protocol") or "").startswith("m3u8") else 0
-            sz = _estimate_bytes(f, duration)
+            candidates.append(f)
+        if not candidates:
+            return None
+
+        sdr_cands = [f for f in candidates if str(f.get("dynamic_range") or "SDR").upper() == "SDR"]
+        pool = sdr_cands if sdr_cands else candidates
+
+        best = None
+        for f in pool:
+            h = int(f.get("height") or 0)
+            c_rank = _codec_rank(f.get("vcodec"), max_h)
+            has_exact = 1 if _real_bytes(f) > 0 else 0
             tbr = float(f.get("tbr") or 0)
-            score = (h, is_hls, tbr, sz)
+            score = (h, c_rank, has_exact, tbr)
             if best is None or score > best[0]:
-                best = (score, f, h, sz)
-        return best
+                best = (score, f, h)
+
+        _, pf, ph = best
+        # Prefer exact filesize/filesize_approx in the same tier so HLS peak BANDWIDTH
+        # does not inflate estimates (e.g. 379 MB peak vs 230 MB actual DASH).
+        pf_fam = _codec_family(pf.get("vcodec"))
+        same_fam_exact = [_real_bytes(f) for f in pool if _real_bytes(f) > 0 and _codec_family(f.get("vcodec")) == pf_fam]
+        any_pool_exact = [_real_bytes(f) for f in pool if _real_bytes(f) > 0]
+        if same_fam_exact:
+            psz = max(same_fam_exact)
+        elif any_pool_exact:
+            psz = max(any_pool_exact)
+        else:
+            psz = _estimate_bytes(pf, duration)
+            if str(pf.get("protocol") or "").startswith("m3u8"):
+                psz = int(psz * 0.68)
+        return (best[0], pf, ph, psz)
 
     options = [
         {

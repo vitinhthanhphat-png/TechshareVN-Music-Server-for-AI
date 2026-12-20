@@ -154,3 +154,20 @@ func TestLibraryUploadSearchRenameDelete(t *testing.T) {
 		t.Fatalf("expected 1 file after delete, got %d", listAfter.TotalCount)
 	}
 }
+
+func TestVideoLibraryKeepsFullTitleWithDash(t *testing.T) {
+	dir := t.TempDir()
+	name := "UỐNG NHẦM ÁNH MẮT - LƯƠNG BÍCH HỮU [pjCzK_-dm-c].mp4"
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("fake-mp4"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vlib := NewVideoLibrary(dir, loghub.New())
+	list := vlib.ListDetailed("")
+	if len(list.Items) != 1 {
+		t.Fatalf("expected 1 video item, got %d", len(list.Items))
+	}
+	want := "UỐNG NHẦM ÁNH MẮT - LƯƠNG BÍCH HỮU [pjCzK_-dm-c]"
+	if list.Items[0].Title != want {
+		t.Fatalf("video title truncated: got %q, want %q", list.Items[0].Title, want)
+	}
+}

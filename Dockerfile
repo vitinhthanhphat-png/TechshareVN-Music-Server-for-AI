@@ -15,7 +15,7 @@ COPY worker/ ./worker/
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG APP_VERSION=1.2.1
+ARG APP_VERSION=1.2.2
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath \
@@ -33,7 +33,7 @@ FROM brainicism/bgutil-ytdlp-pot-provider:2.0.2-deno AS pot-provider
 FROM debian:bookworm-slim
 
 ARG TARGETARCH
-ARG APP_VERSION=1.2.1
+ARG APP_VERSION=1.2.2
 
 LABEL org.opencontainers.image.title="TechshareVN - Music Server for AI" \
       org.opencontainers.image.description="Self-hosted music & YouTube streaming server for Phicomm R1 / Xiaozhi AI speakers" \

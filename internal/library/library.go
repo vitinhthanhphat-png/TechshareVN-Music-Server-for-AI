@@ -80,6 +80,7 @@ type cachedEntry struct {
 type Library struct {
 	musicDir string
 	exts     map[string]bool
+	isVideo  bool
 	log      *loghub.Hub
 
 	mu       sync.RWMutex
@@ -103,6 +104,7 @@ func NewVideoLibrary(videoDir string, log *loghub.Hub) *Library {
 	return &Library{
 		musicDir: videoDir,
 		exts:     videoExts,
+		isVideo:  true,
 		log:      log,
 	}
 }
@@ -272,8 +274,11 @@ func (l *Library) loadItems() []cachedEntry {
 			return nil
 		}
 		relSlash := filepath.ToSlash(rel)
-		artist, title := splitArtistTitle(name)
 		baseName := strings.TrimSuffix(name, filepath.Ext(name))
+		artist, title := "", strings.TrimSpace(baseName)
+		if !l.isVideo {
+			artist, title = splitArtistTitle(name)
+		}
 		tokens := NormalizeTokens(baseName + " " + relSlash)
 		wordSet := make(map[string]struct{}, len(tokens))
 		for _, tok := range tokens {
