@@ -713,13 +713,13 @@ func buildDownloadStrategies(rawURL, quality, targetDir, cookieTmp, ffmpegBin st
 		} else if quality == "720p" || quality == "1080p" {
 			s = append(s,
 				"-f", fmt.Sprintf("bestvideo[height<=%d]+bestaudio/best[height<=%d]", maxH, maxH),
-				"-S", fmt.Sprintf("res:%d,vcodec:h264,ext:mp4:m4a,-hdr", maxH),
+				"-S", fmt.Sprintf("res:%d,vcodec:h264,ext:mp4:m4a", maxH),
 			)
 			s = appendVideoMergeArgs(s)
 		} else {
 			s = append(s,
 				"-f", fmt.Sprintf("bestvideo[height<=%d]+bestaudio/best[height<=%d]", maxH, maxH),
-				"-S", fmt.Sprintf("res:%d,ext:mp4:m4a,-hdr", maxH),
+				"-S", fmt.Sprintf("res:%d,ext:mp4:m4a", maxH),
 			)
 			s = appendVideoMergeArgs(s)
 		}
@@ -739,7 +739,7 @@ func buildDownloadStrategies(rawURL, quality, targetDir, cookieTmp, ffmpegBin st
 		} else {
 			s = append(s,
 				"-f", fmt.Sprintf("bestvideo[protocol^=m3u8][height<=%d]+bestaudio[protocol^=m3u8]/best[protocol^=m3u8][height<=%d][acodec!=none][vcodec!=none]", maxH, maxH),
-				"-S", fmt.Sprintf("res:%d,-hdr", maxH),
+				"-S", fmt.Sprintf("res:%d", maxH),
 			)
 			s = appendVideoMergeArgs(s)
 		}
@@ -759,7 +759,7 @@ func buildDownloadStrategies(rawURL, quality, targetDir, cookieTmp, ffmpegBin st
 		} else {
 			s = append(s,
 				"-f", fmt.Sprintf("bestvideo[protocol^=m3u8][height<=%d]+bestaudio[protocol^=m3u8]/best[protocol^=m3u8][height<=%d][acodec!=none][vcodec!=none]/bestvideo[height<=%d]+bestaudio/best[height<=%d]", maxH, maxH, maxH, maxH),
-				"-S", fmt.Sprintf("res:%d,-hdr", maxH),
+				"-S", fmt.Sprintf("res:%d", maxH),
 			)
 			s = appendVideoMergeArgs(s)
 		}
@@ -779,7 +779,7 @@ func buildDownloadStrategies(rawURL, quality, targetDir, cookieTmp, ffmpegBin st
 		} else {
 			s = append(s,
 				"-f", fmt.Sprintf("bestvideo[height<=%d]+bestaudio[ext=m4a]/bestvideo[height<=%d]+bestaudio/best[height<=%d]", maxH, maxH, maxH),
-				"-S", fmt.Sprintf("res:%d,-hdr", maxH),
+				"-S", fmt.Sprintf("res:%d", maxH),
 			)
 			s = appendVideoMergeArgs(s)
 		}

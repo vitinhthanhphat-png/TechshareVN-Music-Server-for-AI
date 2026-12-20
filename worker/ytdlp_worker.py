@@ -341,7 +341,7 @@ def _handle_resolve_audio(req):
     tmp_cookie, has_cookie = _snapshot_cookiefile()
     if vid:
         if not fallback_client:
-            opts["extractor_args"] = {"youtube": {"player_client": ["web_safari"]}}
+            opts["extractor_args"] = {"youtube": {"player_client": ["default", "web_safari"]}}
             opts["format"] = (
                 "bestaudio[protocol^=m3u8]/"
                 "best[protocol^=m3u8][acodec!=none]/"
@@ -350,7 +350,7 @@ def _handle_resolve_audio(req):
                 "bestaudio/best"
             )
         else:
-            opts["extractor_args"] = {"youtube": {"player_client": ["mweb", "web", "tv_simply", "default"]}}
+            opts["extractor_args"] = {"youtube": {"player_client": ["web_safari", "web_embedded", "tv_simply", "default"]}}
             opts["format"] = (
                 "bestaudio[protocol^=m3u8]/"
                 "best[protocol^=m3u8][acodec!=none]/"
@@ -406,9 +406,9 @@ def _handle_resolve_video(req):
     fallback_client = bool(req.get("fallback_client"))
     page = f"https://www.youtube.com/watch?v={vid}"
     clients = (
-        ["mweb", "web", "tv_simply", "default"]
+        ["web_safari", "web_embedded", "tv_simply", "default"]
         if fallback_client
-        else ["web_safari"]
+        else ["default", "web_safari"]
     )
     fmt = (
         f"best[protocol^=m3u8][height<={q}][acodec!=none][vcodec!=none]/"

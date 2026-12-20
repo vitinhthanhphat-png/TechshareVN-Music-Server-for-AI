@@ -98,8 +98,8 @@ func TestBuildDownloadStrategies(t *testing.T) {
 		if hasArg(strats[0].Args, "player_client=") {
 			t.Fatalf("%s strategy 1 (ytdlp-default) must NOT override player_client", q)
 		}
-		if !hasArg(strats[0].Args, "-hdr") {
-			t.Fatalf("%s strategy 1 missing -hdr sort preference", q)
+		if !hasArg(strats[0].Args, "res:") {
+			t.Fatalf("%s strategy 1 missing res: sort preference", q)
 		}
 		// Strategy 2 uses strict web_safari HLS (m3u8) with --no-cache-dir.
 		if !hasArg(strats[1].Args, "youtube:player_client=web_safari") || !hasArg(strats[1].Args, "protocol^=m3u8") || !hasArg(strats[1].Args, "--no-cache-dir") {
@@ -117,6 +117,9 @@ func TestBuildDownloadStrategies(t *testing.T) {
 			t.Fatalf("%s strategy 4 (android_vr) must NOT pass --cookies", q)
 		}
 		for i, s := range strats {
+			if hasArg(s.Args, "-hdr") {
+				t.Fatalf("%s strategy %d must NOT contain invalid -hdr sort flag", q, i+1)
+			}
 			if !hasArg(s.Args, "TSVN_FMT|") {
 				t.Fatalf("%s strategy %d missing TSVN_FMT print", q, i+1)
 			}

@@ -1083,6 +1083,7 @@
 
     setPlayerLoading(true, loadMsg);
     syncTimelineUI();
+    try { el.load(); } catch {}
     el.play().catch(() => {});
   }
 
@@ -1602,7 +1603,13 @@
       const el = getActiveMediaEl();
       if (!el || !state.currentMedia) return;
       if (el.paused || el.ended) {
-        el.play().catch(() => {});
+        if (el.error || el.readyState === 0 || !el.getAttribute('src')) {
+          loadStreamAt(state.seekOffsetSec);
+          return;
+        }
+        el.play().catch(() => {
+          loadStreamAt(state.seekOffsetSec);
+        });
       } else {
         el.pause();
       }

@@ -16,7 +16,7 @@ import (
 )
 
 // AppVersion is overridden at build time via -ldflags "-X github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/config.AppVersion=..."
-var AppVersion = "1.2.3"
+var AppVersion = "1.2.4"
 
 // AppName is the display name of the server.
 const AppName = "TechshareVN - Music Server for AI"

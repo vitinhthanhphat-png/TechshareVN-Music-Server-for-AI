@@ -344,6 +344,11 @@ func (s *Streamer) StreamVideo(w http.ResponseWriter, r *http.Request, vid, qual
 	if res.Mode == "hls" || (res.URL != "" && isHLSStream(res.URL, res.Protocol)) {
 		return s.streamHLSVideo(w, r, vid, quality, cacheKey, res, startSec)
 	}
+	if res.URL != "" && s.ffmpegBin != "" {
+		// Remux progressive MP4 through ffmpeg fragmented MP4 (-c:v copy) so t=0
+		// gets identical instant-start, readAtLeastOneChunk validation, retry, and pipe fallback.
+		return s.streamHLSVideo(w, r, vid, quality, cacheKey, res, startSec)
+	}
 	if res.Mode == "progressive" && res.URL != "" {
 		return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, res, startSec)
 	}
@@ -542,23 +547,26 @@ func (s *Streamer) streamProgressiveVideo(w http.ResponseWriter, r *http.Request
 			}
 			return doErr
 		}
-		if (upstream.StatusCode == http.StatusForbidden || upstream.StatusCode == http.StatusGone) && attempt == 0 {
+		if upstream.StatusCode >= 400 {
+			code := upstream.StatusCode
 			_ = upstream.Body.Close()
-			s.ytdlp.Invalidate(cacheKey)
-			refreshed, refErr := s.ytdlp.ResolveVideoWithFallback(r.Context(), vid, quality, true)
-			if refErr == nil {
-				if refreshed.Mode == "hls" || (refreshed.URL != "" && isHLSStream(refreshed.URL, refreshed.Protocol)) {
-					return s.streamHLSVideo(w, r, vid, quality, cacheKey, refreshed, startSec)
-				}
-				if refreshed.Mode == "mux" && refreshed.VideoURL != "" && refreshed.AudioURL != "" {
-					return s.streamMuxedVideo(w, r, vid, quality, cacheKey, refreshed, startSec)
-				}
-				if refreshed.URL != "" {
-					res = refreshed
-					continue
+			if (code == http.StatusForbidden || code == http.StatusGone) && attempt == 0 {
+				s.ytdlp.Invalidate(cacheKey)
+				refreshed, refErr := s.ytdlp.ResolveVideoWithFallback(r.Context(), vid, quality, true)
+				if refErr == nil {
+					if refreshed.Mode == "hls" || (refreshed.URL != "" && isHLSStream(refreshed.URL, refreshed.Protocol)) {
+						return s.streamHLSVideo(w, r, vid, quality, cacheKey, refreshed, startSec)
+					}
+					if refreshed.Mode == "mux" && refreshed.VideoURL != "" && refreshed.AudioURL != "" {
+						return s.streamMuxedVideo(w, r, vid, quality, cacheKey, refreshed, startSec)
+					}
+					if refreshed.URL != "" {
+						res = refreshed
+						continue
+					}
 				}
 			}
-			return fmt.Errorf("upstream video returned HTTP %d", upstream.StatusCode)
+			return fmt.Errorf("upstream video returned HTTP %d", code)
 		}
 		resp = upstream
 		break
