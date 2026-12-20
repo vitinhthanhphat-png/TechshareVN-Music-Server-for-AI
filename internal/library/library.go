@@ -34,6 +34,14 @@ var allowedExts = map[string]bool{
 	".aac":  true,
 }
 
+var videoExts = map[string]bool{
+	".mp4":  true,
+	".mkv":  true,
+	".webm": true,
+	".mov":  true,
+	".m4v":  true,
+}
+
 // SearchItem matches the public /library API schema.
 type SearchItem struct {
 	ID       string `json:"id"`
@@ -68,9 +76,10 @@ type cachedEntry struct {
 	words  map[string]struct{}
 }
 
-// Library manages local audio files inside MUSIC_DIR.
+// Library manages local media files inside a root directory (audio or video).
 type Library struct {
 	musicDir string
+	exts     map[string]bool
 	log      *loghub.Hub
 
 	mu       sync.RWMutex
@@ -78,13 +87,36 @@ type Library struct {
 	items    []cachedEntry
 }
 
-// New creates a Library rooted at musicDir.
+// New creates an audio Library rooted at musicDir.
 func New(musicDir string, log *loghub.Hub) *Library {
 	_ = os.MkdirAll(musicDir, 0o755)
 	return &Library{
 		musicDir: musicDir,
+		exts:     allowedExts,
 		log:      log,
 	}
+}
+
+// NewVideoLibrary creates a video Library rooted at videoDir.
+func NewVideoLibrary(videoDir string, log *loghub.Hub) *Library {
+	_ = os.MkdirAll(videoDir, 0o755)
+	return &Library{
+		musicDir: videoDir,
+		exts:     videoExts,
+		log:      log,
+	}
+}
+
+// Dir returns the root directory managed by this Library.
+func (l *Library) Dir() string {
+	return l.musicDir
+}
+
+func (l *Library) getExts() map[string]bool {
+	if len(l.exts) > 0 {
+		return l.exts
+	}
+	return allowedExts
 }
 
 // Invalidate clears the cached directory index.
@@ -228,7 +260,7 @@ func (l *Library) loadItems() []cachedEntry {
 		if strings.HasPrefix(name, ".") {
 			return nil
 		}
-		if !allowedExts[strings.ToLower(filepath.Ext(name))] {
+		if !l.getExts()[strings.ToLower(filepath.Ext(name))] {
 			return nil
 		}
 		info, err := d.Info()
@@ -391,7 +423,7 @@ func (l *Library) SaveUpload(filename string, r io.Reader) (string, error) {
 	if err := os.MkdirAll(l.musicDir, 0o755); err != nil {
 		return "", fmt.Errorf("create music dir: %w", err)
 	}
-	cleanName, err := SanitizeFilename(filename)
+	cleanName, err := sanitizeFilenameWithExts(filename, l.getExts())
 	if err != nil {
 		return "", err
 	}
@@ -454,7 +486,7 @@ func (l *Library) RenameFile(rel, newName string) (string, error) {
 	if filepath.Ext(rawName) == "" {
 		rawName += oldExt
 	}
-	cleanName, err := SanitizeFilename(rawName)
+	cleanName, err := sanitizeFilenameWithExts(rawName, l.getExts())
 	if err != nil {
 		return "", err
 	}
@@ -498,6 +530,10 @@ func (l *Library) DeleteFile(rel string) error {
 // SanitizeFilename keeps readable UTF-8/spaces/dashes, strips path separators, control chars,
 // and leading dots, and enforces an allowed audio extension.
 func SanitizeFilename(raw string) (string, error) {
+	return sanitizeFilenameWithExts(raw, allowedExts)
+}
+
+func sanitizeFilenameWithExts(raw string, exts map[string]bool) (string, error) {
 	// Take basename across both Unix and Windows separators.
 	name := strings.ReplaceAll(raw, "\\", "/")
 	if idx := strings.LastIndex(name, "/"); idx >= 0 {
@@ -517,8 +553,8 @@ func SanitizeFilename(raw string) (string, error) {
 		return "", errors.New("invalid filename")
 	}
 	ext := strings.ToLower(filepath.Ext(cleaned))
-	if !allowedExts[ext] {
-		return "", fmt.Errorf("unsupported audio extension: %s", ext)
+	if !exts[ext] {
+		return "", fmt.Errorf("unsupported file extension: %s", ext)
 	}
 	base := strings.TrimSpace(strings.TrimSuffix(cleaned, filepath.Ext(cleaned)))
 	if base == "" {

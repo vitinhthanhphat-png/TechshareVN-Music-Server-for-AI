@@ -16,7 +16,7 @@ import (
 )
 
 // AppVersion is overridden at build time via -ldflags "-X github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/config.AppVersion=..."
-var AppVersion = "1.1.2"
+var AppVersion = "1.2.0"
 
 // AppName is the display name of the server.
 const AppName = "TechshareVN - Music Server for AI"
@@ -48,15 +48,18 @@ type Settings struct {
 
 // Paths holds the resolved directory and file layout under DATA_DIR.
 type Paths struct {
-	DataDir    string
-	BinDir     string
-	ConfigDir  string
-	MusicDir   string
-	RuntimeDir string
-	YtDlpDir   string
-	ConfigFile string
-	BridgeFile string
-	CookieFile string
+	DataDir       string
+	BinDir        string
+	ConfigDir     string
+	MusicDir      string
+	DownloadsDir  string
+	RuntimeDir    string
+	YtDlpDir      string
+	PotDir        string
+	ConfigFile    string
+	BridgeFile    string
+	CookieFile    string
+	PlaylistsFile string
 }
 
 // CookiesInfo describes the current state of cookies.txt.
@@ -83,23 +86,30 @@ func ResolvePaths() Paths {
 	if musicDir == "" {
 		musicDir = filepath.Join(dataDir, "music")
 	}
+	downloadsDir := strings.TrimSpace(os.Getenv("DOWNLOADS_DIR"))
+	if downloadsDir == "" {
+		downloadsDir = filepath.Join(dataDir, "downloads")
+	}
 	configDir := filepath.Join(dataDir, "config")
 	return Paths{
-		DataDir:    dataDir,
-		BinDir:     filepath.Join(dataDir, "bin"),
-		ConfigDir:  configDir,
-		MusicDir:   musicDir,
-		RuntimeDir: filepath.Join(dataDir, "runtime"),
-		YtDlpDir:   filepath.Join(dataDir, "ytdlp"),
-		ConfigFile: filepath.Join(configDir, "config.json"),
-		BridgeFile: filepath.Join(configDir, "bridge_key.txt"),
-		CookieFile: filepath.Join(configDir, "cookies.txt"),
+		DataDir:       dataDir,
+		BinDir:        filepath.Join(dataDir, "bin"),
+		ConfigDir:     configDir,
+		MusicDir:      musicDir,
+		DownloadsDir:  downloadsDir,
+		RuntimeDir:    filepath.Join(dataDir, "runtime"),
+		YtDlpDir:      filepath.Join(dataDir, "ytdlp"),
+		PotDir:        filepath.Join(dataDir, "pot"),
+		ConfigFile:    filepath.Join(configDir, "config.json"),
+		BridgeFile:    filepath.Join(configDir, "bridge_key.txt"),
+		CookieFile:    filepath.Join(configDir, "cookies.txt"),
+		PlaylistsFile: filepath.Join(configDir, "playlists.json"),
 	}
 }
 
 // EnsureDirs creates all required runtime subdirectories.
 func (p Paths) EnsureDirs() error {
-	for _, dir := range []string{p.DataDir, p.BinDir, p.ConfigDir, p.MusicDir, p.RuntimeDir, p.YtDlpDir} {
+	for _, dir := range []string{p.DataDir, p.BinDir, p.ConfigDir, p.MusicDir, p.DownloadsDir, p.RuntimeDir, p.YtDlpDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("create dir %s: %w", dir, err)
 		}

@@ -113,7 +113,12 @@
         </button>
         <button type="button" class="nav-item" data-tab="library" role="tab" aria-selected="false" aria-controls="panel-library">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
-          <span>Kho nhạc</span>
+          <span>Kho Media</span>
+          <span id="nav-dl-badge" class="badge badge--accent hidden">0</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="playlists" role="tab" aria-selected="false" aria-controls="panel-playlists">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="15" y2="18"></line><polygon points="18,16 22,18.5 18,21" fill="currentColor" stroke="none"></polygon><circle cx="4" cy="6" r="1" fill="currentColor"></circle><circle cx="4" cy="12" r="1" fill="currentColor"></circle><circle cx="4" cy="18" r="1" fill="currentColor"></circle></svg>
+          <span>Playlist</span>
         </button>
         <button type="button" class="nav-item" data-tab="cookies" role="tab" aria-selected="false" aria-controls="panel-cookies">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a10 10 0 1 0 10 10 4 4 0 0 1-5-5 4 4 0 0 1-5-5"></path><circle cx="8.5" cy="10.5" r="1" fill="currentColor"></circle><circle cx="10" cy="15.5" r="1" fill="currentColor"></circle><circle cx="15" cy="14" r="1" fill="currentColor"></circle></svg>
@@ -163,7 +168,8 @@
         <button type="button" class="nav-pill active" data-tab="overview">Tổng quan</button>
         <button type="button" class="nav-pill" data-tab="devices">Thiết bị</button>
         <button type="button" class="nav-pill" data-tab="youtube">YouTube &amp; Video</button>
-        <button type="button" class="nav-pill" data-tab="library">Kho nhạc</button>
+        <button type="button" class="nav-pill" data-tab="library">Kho Media</button>
+        <button type="button" class="nav-pill" data-tab="playlists">Playlist</button>
         <button type="button" class="nav-pill" data-tab="cookies">Cookies</button>
         <button type="button" class="nav-pill" data-tab="updates">Cập nhật</button>
         <button type="button" class="nav-pill" data-tab="settings">Cài đặt</button>
@@ -172,6 +178,111 @@
 
     <!-- Main Workspace -->
     <main class="main-content">
+      <!-- Global Persistent Media Player -->
+      <div id="media-player-card" class="card player-card global-player-card hidden">
+        <div class="player-top">
+          <div class="player-meta">
+            <div class="player-badges">
+              <span id="player-source-badge" class="badge badge--accent">YouTube</span>
+              <span id="player-live-badge" class="badge badge--danger hidden">LIVE</span>
+              <span id="player-duration-badge" class="badge badge--neutral hidden"></span>
+              <span id="player-queue-pos-badge" class="badge badge--neutral hidden"></span>
+            </div>
+            <h2 id="player-title" class="player-title">--</h2>
+            <p id="player-channel" class="player-channel">--</p>
+          </div>
+          <div class="toolbar">
+            <button id="player-queue-toggle" type="button" class="btn btn--ghost btn--sm" title="Mở / đóng hàng đợi phát">
+              <span>Hàng đợi (<span id="player-queue-count">0</span>)</span>
+            </button>
+            <button id="player-close-btn" type="button" class="btn btn--danger-soft btn--sm" title="Dừng phát và giải phóng tiến trình ffmpeg">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+              <span>Đóng</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="player-controls-bar">
+          <div id="player-mode-group" class="segmented" role="group" aria-label="Chế độ phát">
+            <button type="button" class="seg-btn active" data-player-mode="video">🎬 Xem Video</button>
+            <button type="button" class="seg-btn" data-player-mode="audio">🎧 Nghe Audio</button>
+            <button type="button" class="seg-btn" data-player-mode="embed">🌐 YouTube Embed</button>
+          </div>
+
+          <div id="player-quality-wrap" class="quality-wrap">
+            <label for="player-quality" class="muted">Chất lượng:</label>
+            <select id="player-quality" class="select select--sm">
+              <option value="360">360p (Tiết kiệm)</option>
+              <option value="480" selected>480p (Cân bằng)</option>
+              <option value="720">720p (Sắc nét)</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="player-stage" class="player-stage">
+          <div id="player-video-wrap" class="media-wrap hidden">
+            <div class="video-box">
+              <video id="player-video" playsinline preload="none"></video>
+              <div id="player-video-loading" class="media-loading hidden">
+                <div class="spinner" aria-hidden="true"></div>
+                <span id="player-video-loading-text">Đang tải luồng...</span>
+              </div>
+            </div>
+          </div>
+          <div id="player-audio-wrap" class="media-wrap media-wrap--audio hidden">
+            <div id="player-audio-visualizer" class="audio-visualizer-bar paused" aria-hidden="true">
+              <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+            </div>
+            <audio id="player-audio" preload="none" class="sr-only"></audio>
+            <p id="player-audio-hint" class="muted small">Đang phát luồng âm thanh MP3 qua máy chủ.</p>
+          </div>
+          <div id="player-transport" class="player-transport hidden">
+            <button id="player-prev-btn" type="button" class="transport-btn" aria-label="Bài trước" title="Bài trước">
+              <svg viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="3" height="14" rx="1"></rect><polygon points="19,5 9,12 19,19"></polygon></svg>
+            </button>
+            <button id="player-play-btn" type="button" class="transport-btn transport-btn--primary" aria-label="Phát / Tạm dừng" title="Phát / Tạm dừng">
+              <svg id="player-play-icon" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"></polygon></svg>
+              <svg id="player-pause-icon" class="hidden" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>
+            </button>
+            <button id="player-next-btn" type="button" class="transport-btn" aria-label="Bài kế tiếp" title="Bài kế tiếp">
+              <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="5,5 15,12 5,19"></polygon><rect x="16" y="5" width="3" height="14" rx="1"></rect></svg>
+            </button>
+            <span id="player-time-current" class="transport-time mono">0:00</span>
+            <div class="transport-seek-wrap">
+              <input id="player-seek" type="range" class="transport-seek" min="0" max="100" value="0" step="1" aria-label="Tua thời gian">
+            </div>
+            <span id="player-time-total" class="transport-time mono">0:00</span>
+            <button id="player-shuffle-btn" type="button" class="transport-btn" aria-label="Phát ngẫu nhiên" title="Phát ngẫu nhiên">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 3 21 3 21 8"></polyline><line x1="4" y1="20" x2="21" y2="3"></line><polyline points="21 16 21 21 16 21"></polyline><line x1="15" y1="15" x2="21" y2="21"></line><line x1="4" y1="4" x2="9" y2="9"></line></svg>
+            </button>
+            <button id="player-repeat-btn" type="button" class="transport-btn" aria-label="Lặp lại" title="Lặp lại: Tắt">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"></polyline><path d="M3 11V9a4 4 0 0 1 4-4h14"></path><polyline points="7 23 3 19 7 15"></polyline><path d="M21 13v2a4 4 0 0 1-4 4H3"></path></svg>
+              <span id="player-repeat-badge" class="repeat-one-dot hidden">1</span>
+            </button>
+            <button id="player-mute-btn" type="button" class="transport-btn" aria-label="Tắt / Bật tiếng" title="Tắt / Bật tiếng">
+              <svg id="player-vol-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path></svg>
+              <svg id="player-muted-icon" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>
+            </button>
+            <input id="player-volume" type="range" class="transport-volume" min="0" max="1" step="0.05" value="1" aria-label="Âm lượng">
+            <button id="player-fullscreen-btn" type="button" class="transport-btn hidden" aria-label="Toàn màn hình" title="Toàn màn hình">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+            </button>
+          </div>
+          <div id="player-embed-wrap" class="media-wrap media-wrap--embed hidden">
+            <div id="player-embed-slot" class="embed-slot"></div>
+            <p class="muted small">Chế độ Embed phát trực tiếp từ YouTube, giúp tiết kiệm băng thông VPS/NAS.</p>
+          </div>
+        </div>
+
+        <div id="player-queue-drawer" class="queue-drawer hidden">
+          <div class="queue-drawer-header">
+            <span class="small muted">Danh sách phát hiện tại</span>
+            <button id="player-queue-clear" type="button" class="btn btn--ghost btn--sm">Xóa hàng đợi</button>
+          </div>
+          <div id="player-queue-list" class="queue-list"></div>
+        </div>
+      </div>
+
       <!-- TAB 1: TỔNG QUAN -->
       <section id="panel-overview" class="tab-panel active" role="tabpanel" aria-labelledby="tab-title-overview">
         <div class="page-header">
@@ -390,83 +501,7 @@
           </form>
         </div>
 
-        <!-- Featured Media Player -->
-        <div id="media-player-card" class="card player-card hidden">
-          <div class="player-top">
-            <div class="player-meta">
-              <div class="player-badges">
-                <span id="player-source-badge" class="badge badge--accent">YouTube</span>
-                <span id="player-live-badge" class="badge badge--danger hidden">LIVE</span>
-                <span id="player-duration-badge" class="badge badge--neutral hidden"></span>
-              </div>
-              <h2 id="player-title" class="player-title">--</h2>
-              <p id="player-channel" class="player-channel">--</p>
-            </div>
-            <button id="player-close-btn" type="button" class="btn btn--danger-soft btn--sm" title="Dừng phát và giải phóng tiến trình ffmpeg">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-              <span>Đóng / Dừng phát</span>
-            </button>
-          </div>
-
-          <div class="player-controls-bar">
-            <div id="player-mode-group" class="segmented" role="group" aria-label="Chế độ phát">
-              <button type="button" class="seg-btn active" data-player-mode="video">🎬 Xem Video</button>
-              <button type="button" class="seg-btn" data-player-mode="audio">🎧 Nghe Audio</button>
-              <button type="button" class="seg-btn" data-player-mode="embed">🌐 YouTube Embed</button>
-            </div>
-
-            <div id="player-quality-wrap" class="quality-wrap">
-              <label for="player-quality" class="muted">Chất lượng:</label>
-              <select id="player-quality" class="select select--sm">
-                <option value="360">360p (Tiết kiệm)</option>
-                <option value="480" selected>480p (Cân bằng)</option>
-                <option value="720">720p (Sắc nét)</option>
-              </select>
-            </div>
-          </div>
-
-          <div id="player-stage" class="player-stage">
-            <div id="player-video-wrap" class="media-wrap hidden">
-              <div class="video-box">
-                <video id="player-video" playsinline preload="none"></video>
-                <div id="player-video-loading" class="media-loading hidden">
-                  <div class="spinner" aria-hidden="true"></div>
-                  <span id="player-video-loading-text">Đang tải luồng...</span>
-                </div>
-              </div>
-            </div>
-            <div id="player-audio-wrap" class="media-wrap media-wrap--audio hidden">
-              <div id="player-audio-visualizer" class="audio-visualizer-bar paused" aria-hidden="true">
-                <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
-              </div>
-              <audio id="player-audio" preload="none" class="sr-only"></audio>
-              <p id="player-audio-hint" class="muted small">Đang phát luồng âm thanh MP3 qua máy chủ.</p>
-            </div>
-            <div id="player-transport" class="player-transport hidden">
-              <button id="player-play-btn" type="button" class="transport-btn" aria-label="Phát / Tạm dừng" title="Phát / Tạm dừng">
-                <svg id="player-play-icon" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"></polygon></svg>
-                <svg id="player-pause-icon" class="hidden" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>
-              </button>
-              <span id="player-time-current" class="transport-time mono">0:00</span>
-              <div class="transport-seek-wrap">
-                <input id="player-seek" type="range" class="transport-seek" min="0" max="100" value="0" step="1" aria-label="Tua thời gian">
-              </div>
-              <span id="player-time-total" class="transport-time mono">0:00</span>
-              <button id="player-mute-btn" type="button" class="transport-btn" aria-label="Tắt / Bật tiếng" title="Tắt / Bật tiếng">
-                <svg id="player-vol-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path></svg>
-                <svg id="player-muted-icon" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>
-              </button>
-              <input id="player-volume" type="range" class="transport-volume" min="0" max="1" step="0.05" value="1" aria-label="Âm lượng">
-              <button id="player-fullscreen-btn" type="button" class="transport-btn hidden" aria-label="Toàn màn hình" title="Toàn màn hình">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
-              </button>
-            </div>
-            <div id="player-embed-wrap" class="media-wrap media-wrap--embed hidden">
-              <div id="player-embed-slot" class="embed-slot"></div>
-              <p class="muted small">Chế độ Embed phát trực tiếp từ YouTube, giúp tiết kiệm băng thông VPS/NAS.</p>
-            </div>
-          </div>
-        </div>
+        <!-- Featured Media Player moved globally above panels -->
 
         <!-- Search Results -->
         <div class="card">
@@ -512,75 +547,195 @@
       <section id="panel-library" class="tab-panel" role="tabpanel" aria-labelledby="tab-title-library">
         <div class="page-header">
           <div>
-            <h1 id="tab-title-library" class="page-title">Kho nhạc nội bộ</h1>
-            <p class="page-subtitle">Quản lý các tệp âm thanh lưu trực tiếp trên máy chủ để phát ngoại tuyến siêu nhanh.</p>
+            <h1 id="tab-title-library" class="page-title">Kho Media (MP3 &amp; Video 1K–4K)</h1>
+            <p class="page-subtitle">Quản lý kho nhạc offline cho loa AI, tải video YouTube 720p/1080p/2K/4K, lưu vào NAS hoặc tải thẳng về máy local.</p>
           </div>
           <div class="header-actions">
-            <div class="summary-chip">
-              <strong id="lib-total-count">0</strong> bài &middot; <strong id="lib-total-bytes">0 B</strong>
+            <div id="lib-subtab-group" class="segmented" role="group" aria-label="Loại Media">
+              <button type="button" class="seg-btn active" data-lib-subtab="music">🎵 Kho nhạc MP3</button>
+              <button type="button" class="seg-btn" data-lib-subtab="video">🎬 Kho Video &amp; Tải YouTube</button>
             </div>
           </div>
         </div>
 
-        <!-- Upload Zone -->
-        <div class="card">
-          <div id="upload-dropzone" class="dropzone" role="button" tabindex="0" aria-label="Kéo thả hoặc bấm để tải tệp nhạc lên">
-            <input id="upload-file-input" type="file" multiple accept=".mp3,.m4a,.flac,.wav,.ogg,.opus,.aac" class="sr-only">
-            <div class="dropzone-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
-            </div>
-            <div class="dropzone-title">Kéo thả tệp nhạc vào đây hoặc bấm để chọn nhiều tệp</div>
-            <div class="dropzone-sub">Hỗ trợ: <code>.mp3</code>, <code>.m4a</code>, <code>.flac</code>, <code>.wav</code>, <code>.ogg</code>, <code>.opus</code>, <code>.aac</code></div>
+        <div id="lib-subpanel-music">
+          <div class="summary-chip mb-12">
+            <strong id="lib-total-count">0</strong> bài &middot; <strong id="lib-total-bytes">0 B</strong>
           </div>
 
-          <div id="upload-progress-wrap" class="upload-progress hidden">
-            <div class="upload-progress-meta">
-              <span id="upload-progress-label">Đang tải lên...</span>
-              <span id="upload-progress-pct" class="mono">0%</span>
+          <!-- Upload Zone -->
+          <div class="card">
+            <div id="upload-dropzone" class="dropzone" role="button" tabindex="0" aria-label="Kéo thả hoặc bấm để tải tệp nhạc lên">
+              <input id="upload-file-input" type="file" multiple accept=".mp3,.m4a,.flac,.wav,.ogg,.opus,.aac" class="sr-only">
+              <div class="dropzone-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
+              </div>
+              <div class="dropzone-title">Kéo thả tệp nhạc vào đây hoặc bấm để chọn nhiều tệp</div>
+              <div class="dropzone-sub">Hỗ trợ: <code>.mp3</code>, <code>.m4a</code>, <code>.flac</code>, <code>.wav</code>, <code>.ogg</code>, <code>.opus</code>, <code>.aac</code></div>
             </div>
-            <div class="progress-track">
-              <div id="upload-progress-bar" class="progress-fill" style="width: 0%"></div>
+
+            <div id="upload-progress-wrap" class="upload-progress hidden">
+              <div class="upload-progress-meta">
+                <span id="upload-progress-label">Đang tải lên...</span>
+                <span id="upload-progress-pct" class="mono">0%</span>
+              </div>
+              <div class="progress-track">
+                <div id="upload-progress-bar" class="progress-fill" style="width: 0%"></div>
+              </div>
             </div>
+
+            <div id="upload-result-box" class="upload-result hidden"></div>
           </div>
 
-          <div id="upload-result-box" class="upload-result hidden"></div>
+          <!-- Library Table -->
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Danh sách bài hát</h2>
+              <form id="lib-search-form" class="toolbar">
+                <button id="lib-play-all-btn" type="button" class="btn btn--primary btn--sm">▶ Phát tất cả</button>
+                <input id="lib-search-input" type="search" class="input input--sm" placeholder="Tìm theo tên bài, ca sĩ...">
+                <button type="submit" class="btn btn--secondary btn--sm">Tìm</button>
+                <button id="lib-refresh-btn" type="button" class="btn btn--ghost btn--sm">Tải lại</button>
+              </form>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Tên bài hát</th>
+                    <th>Ca sĩ</th>
+                    <th class="col-num">Dung lượng</th>
+                    <th>Cập nhật</th>
+                    <th class="col-actions">Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="lib-table-body">
+                  <tr><td colspan="5" class="table-empty">Đang tải danh sách nhạc...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
 
-        <!-- Inline Preview Bar -->
-        <div id="lib-preview-bar" class="card preview-bar hidden">
-          <div class="preview-info">
-            <span class="badge badge--accent">Đang nghe thử</span>
-            <strong id="lib-preview-title" class="truncate">--</strong>
-          </div>
-          <audio id="lib-preview-audio" controls preload="none"></audio>
-          <button id="lib-preview-close" type="button" class="btn btn--ghost btn--sm" aria-label="Đóng trình nghe thử">Đóng</button>
-        </div>
-
-        <!-- Library Table -->
-        <div class="card">
-          <div class="card-header">
-            <h2 class="card-title">Danh sách bài hát</h2>
-            <form id="lib-search-form" class="toolbar">
-              <input id="lib-search-input" type="search" class="input input--sm" placeholder="Tìm theo tên bài, ca sĩ...">
-              <button type="submit" class="btn btn--secondary btn--sm">Tìm</button>
-              <button id="lib-refresh-btn" type="button" class="btn btn--ghost btn--sm">Tải lại</button>
+        <div id="lib-subpanel-video" class="hidden">
+          <!-- YouTube Downloader Card -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Tải YouTube (MP3 / 720p / 1080p / 2K / 4K)</h2>
+                <p class="card-desc">Dán link video hoặc playlist YouTube để kiểm tra chất lượng hỗ trợ, lưu vào NAS hoặc tải thẳng về máy local.</p>
+              </div>
+            </div>
+            <form id="dl-inspect-form" class="search-bar">
+              <div class="search-input-wrap">
+                <input id="dl-url-input" type="text" class="input" placeholder="https://www.youtube.com/watch?v=... hoặc link playlist ?list=..." autocomplete="off">
+              </div>
+              <button id="dl-inspect-btn" type="submit" class="btn btn--primary">Phân tích link</button>
             </form>
+            <div id="dl-inspect-result" class="dl-inspect-result hidden mt-12"></div>
           </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Tên bài hát</th>
-                  <th>Ca sĩ</th>
-                  <th class="col-num">Dung lượng</th>
-                  <th>Cập nhật</th>
-                  <th class="col-actions">Thao tác</th>
-                </tr>
-              </thead>
-              <tbody id="lib-table-body">
-                <tr><td colspan="5" class="table-empty">Đang tải danh sách nhạc...</td></tr>
-              </tbody>
-            </table>
+
+          <!-- Download Queue Card -->
+          <div class="card">
+            <div class="card-header">
+              <div class="card-header-inline">
+                <h2 class="card-title">Hàng đợi tải xuống</h2>
+                <span id="dl-active-badge" class="badge badge--neutral">0 đang tải</span>
+              </div>
+              <div class="toolbar">
+                <button id="dl-clear-done-btn" type="button" class="btn btn--ghost btn--sm">Dọn đã xong</button>
+                <button id="dl-refresh-btn" type="button" class="btn btn--secondary btn--sm">Làm mới</button>
+              </div>
+            </div>
+            <div id="dl-jobs-list" class="dl-jobs-list">
+              <div class="empty-state"><p>Chưa có tác vụ tải nào.</p></div>
+            </div>
+          </div>
+
+          <!-- Offline Video Library Table -->
+          <div class="card">
+            <div class="card-header">
+              <div class="card-header-inline">
+                <h2 class="card-title">Kho Video Offline (NAS)</h2>
+                <span class="summary-chip"><strong id="vid-total-count">0</strong> video &middot; <strong id="vid-total-bytes">0 B</strong></span>
+              </div>
+              <form id="vid-search-form" class="toolbar">
+                <button id="vid-play-all-btn" type="button" class="btn btn--primary btn--sm">▶ Phát tất cả</button>
+                <input id="vid-search-input" type="search" class="input input--sm" placeholder="Tìm video...">
+                <button type="submit" class="btn btn--secondary btn--sm">Tìm</button>
+                <button id="vid-refresh-btn" type="button" class="btn btn--ghost btn--sm">Tải lại</button>
+              </form>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Tên video</th>
+                    <th class="col-num">Dung lượng</th>
+                    <th>Cập nhật</th>
+                    <th class="col-actions">Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="vid-table-body">
+                  <tr><td colspan="4" class="table-empty">Đang tải danh sách video...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: PLAYLIST -->
+      <section id="panel-playlists" class="tab-panel" role="tabpanel" aria-labelledby="tab-title-playlists">
+        <div class="page-header">
+          <div>
+            <h1 id="tab-title-playlists" class="page-title">Playlist MP3 &amp; Video</h1>
+            <p class="page-subtitle">Tạo, lưu trữ và phát liên tục danh sách nhạc MP3, video offline hoặc YouTube.</p>
+          </div>
+          <div class="header-actions">
+            <button id="pl-create-btn" type="button" class="btn btn--primary">+ Tạo Playlist</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <form id="pl-import-form" class="search-bar">
+            <div class="search-input-wrap">
+              <input id="pl-import-url" type="text" class="input" placeholder="Dán link YouTube Playlist (?list=...) để nhập nhanh..." autocomplete="off">
+            </div>
+            <select id="pl-import-kind" class="select select--sm" style="width:auto">
+              <option value="audio">Chế độ Audio (MP3)</option>
+              <option value="video">Chế độ Video</option>
+            </select>
+            <button id="pl-import-btn" type="submit" class="btn btn--secondary">Nhập Playlist</button>
+          </form>
+        </div>
+
+        <div class="playlist-layout">
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Danh sách Playlist</h2>
+            </div>
+            <div id="pl-sidebar-list" class="pl-sidebar-list">
+              <div class="empty-state"><p>Chưa có playlist nào.</p></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 id="pl-detail-title" class="card-title">Chọn một playlist</h2>
+                <p id="pl-detail-meta" class="card-desc">--</p>
+              </div>
+              <div id="pl-detail-actions" class="toolbar hidden">
+                <button id="pl-play-all-btn" type="button" class="btn btn--primary btn--sm">▶ Phát tuần tự</button>
+                <button id="pl-shuffle-btn" type="button" class="btn btn--secondary btn--sm">🔀 Ngẫu nhiên</button>
+                <button id="pl-rename-btn" type="button" class="btn btn--ghost btn--sm">Đổi tên</button>
+                <button id="pl-delete-btn" type="button" class="btn btn--danger-soft btn--sm">Xóa</button>
+              </div>
+            </div>
+            <div id="pl-tracks-list" class="pl-tracks-list">
+              <div class="empty-state"><p>Chọn hoặc tạo một playlist để bắt đầu.</p></div>
+            </div>
           </div>
         </div>
       </section>
@@ -679,7 +834,7 @@
         <div class="page-header">
           <div>
             <h1 id="tab-title-updates" class="page-title">Cập nhật hệ thống</h1>
-            <p class="page-subtitle">Kiểm tra và nâng cấp <code>yt-dlp</code> cùng mã nguồn máy chủ từ GitHub Releases.</p>
+            <p class="page-subtitle">Kiểm tra và nâng cấp <code>yt-dlp</code>, <code>bgutil-pot</code> cùng mã nguồn máy chủ từ GitHub Releases.</p>
           </div>
           <div class="header-actions">
             <span id="updates-last-check" class="muted small">Lần kiểm tra cuối: --</span>
@@ -780,6 +935,38 @@
               <button id="btn-rollback-app" type="button" class="btn btn--warning-soft" disabled>Khôi phục bản trước (Rollback)</button>
             </div>
           </div>
+        </div>
+
+        <!-- bgutil-pot PO Token Server Card -->
+        <div class="card mt-16">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">PO Token Server (bgutil-pot)</h2>
+              <p class="card-desc">Tự động cấp PO Token để phát &amp; tải YouTube không cần <code>cookies.txt</code> (đồng bộ cả Server Deno &amp; Plugin Python).</p>
+            </div>
+            <span id="pot-update-badge" class="badge badge--neutral">--</span>
+          </div>
+
+          <div class="version-compare">
+            <div class="version-box">
+              <span class="version-label">Đang chạy</span>
+              <strong id="upd-pot-current" class="mono">--</strong>
+            </div>
+            <div class="version-arrow" aria-hidden="true">→</div>
+            <div class="version-box">
+              <span class="version-label">Mới nhất</span>
+              <strong id="upd-pot-latest" class="mono">--</strong>
+            </div>
+          </div>
+
+          <div id="pot-update-result" class="alert hidden mt-12" role="status"></div>
+
+          <div class="btn-row mt-16">
+            <button id="btn-check-pot" type="button" class="btn btn--secondary">Kiểm tra</button>
+            <button id="btn-update-pot" type="button" class="btn btn--primary" disabled>Cập nhật bgutil-pot ngay</button>
+            <a id="upd-pot-release-link" href="#" target="_blank" rel="noopener noreferrer" class="btn btn--ghost hidden">Xem trên GitHub ↗</a>
+          </div>
+          <p class="field-hint mt-8">Cập nhật nóng không cần khởi động lại container; tự động khôi phục phiên bản cũ nếu health-check lỗi.</p>
         </div>
       </section>
 
@@ -987,6 +1174,54 @@
         <button type="submit" class="btn btn--primary">Lưu tên</button>
       </div>
     </form>
+  </div>
+
+  <!-- Download Format Picker Modal -->
+  <div id="dl-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="dl-modal-title">
+    <div class="modal-card modal-card--wide">
+      <div class="card-header" style="margin-bottom:8px;">
+        <div>
+          <h3 id="dl-modal-title" class="modal-title">Tải xuống từ YouTube</h3>
+          <p id="dl-modal-subtitle" class="muted small truncate">--</p>
+        </div>
+        <button id="dl-modal-close" type="button" class="btn btn--ghost btn--sm">Đóng</button>
+      </div>
+      <div id="dl-modal-body" class="mt-8">
+        <div class="empty-state"><div class="spinner"></div><p class="mt-8">Đang quét chất lượng hỗ trợ...</p></div>
+      </div>
+      <div class="field mt-12">
+        <label for="dl-modal-savemode">Nơi lưu file</label>
+        <select id="dl-modal-savemode" class="select">
+          <option value="nas">Lưu vào NAS (Kho Media offline)</option>
+          <option value="both">Lưu vào NAS + Tự tải về máy local</option>
+          <option value="local">Chỉ tải về máy local (tự xóa bản NAS sau khi tải)</option>
+        </select>
+      </div>
+      <div class="modal-actions">
+        <button id="dl-modal-cancel" type="button" class="btn btn--ghost">Hủy</button>
+        <button id="dl-modal-submit" type="button" class="btn btn--primary" disabled>Bắt đầu tải</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add to Playlist / Queue Modal -->
+  <div id="pl-add-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pl-add-modal-title">
+    <div class="modal-card">
+      <h3 id="pl-add-modal-title" class="modal-title">Thêm vào Playlist / Hàng đợi</h3>
+      <p id="pl-add-modal-track" class="muted small mt-8 truncate">--</p>
+      <div class="btn-row mt-12">
+        <button id="pl-add-queue-btn" type="button" class="btn btn--secondary btn--block">+ Thêm vào Hàng đợi phát tiếp</button>
+      </div>
+      <div class="divider"></div>
+      <div id="pl-add-list" class="pl-pick-list"></div>
+      <form id="pl-add-new-form" class="copy-row mt-12">
+        <input id="pl-add-new-name" type="text" class="input input--sm" placeholder="Hoặc tạo playlist mới...">
+        <button type="submit" class="btn btn--primary btn--sm">Tạo &amp; Thêm</button>
+      </form>
+      <div class="modal-actions">
+        <button id="pl-add-modal-close" type="button" class="btn btn--ghost">Đóng</button>
+      </div>
+    </div>
   </div>
 
   <!-- Toast Stack -->

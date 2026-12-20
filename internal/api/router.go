@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -19,9 +21,11 @@ import (
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/auth"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/config"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/devices"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/downloader"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/library"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/loghub"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/media"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/playlists"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/pot"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/radio"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/security"
@@ -48,6 +52,9 @@ type Server struct {
 	ytdlpMgr  *ytdlp.Manager
 	streamer  *media.Streamer
 	lib       *library.Library
+	videoLib  *library.Library
+	dlMgr     *downloader.Manager
+	plMgr     *playlists.Manager
 	devMgr    *devices.Manager
 	radioSvc  *radio.Service
 	updater   *updater.Updater
@@ -67,6 +74,9 @@ func NewServer(
 	ytdlpMgr *ytdlp.Manager,
 	streamer *media.Streamer,
 	lib *library.Library,
+	videoLib *library.Library,
+	dlMgr *downloader.Manager,
+	plMgr *playlists.Manager,
 	devMgr *devices.Manager,
 	radioSvc *radio.Service,
 	upd *updater.Updater,
@@ -81,6 +91,9 @@ func NewServer(
 		ytdlpMgr:  ytdlpMgr,
 		streamer:  streamer,
 		lib:       lib,
+		videoLib:  videoLib,
+		dlMgr:     dlMgr,
+		plMgr:     plMgr,
 		devMgr:    devMgr,
 		radioSvc:  radioSvc,
 		updater:   upd,
@@ -181,8 +194,27 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/admin/updates/status", s.adminAuth(s.handleAdminUpdatesStatus))
 	s.mux.HandleFunc("POST /api/admin/updates/check", s.adminAuth(s.handleAdminUpdatesCheck))
 	s.mux.HandleFunc("POST /api/admin/updates/ytdlp", s.adminAuth(s.handleAdminUpdatesYtDlp))
+	s.mux.HandleFunc("POST /api/admin/updates/pot", s.adminAuth(s.handleAdminUpdatesPot))
 	s.mux.HandleFunc("POST /api/admin/updates/app", s.adminAuth(s.handleAdminUpdatesApp))
 	s.mux.HandleFunc("POST /api/admin/updates/rollback", s.adminAuth(s.handleAdminUpdatesRollback))
+	s.mux.HandleFunc("POST /api/admin/downloads/inspect", s.adminAuth(s.handleAdminDownloadsInspect))
+	s.mux.HandleFunc("GET /api/admin/downloads", s.adminAuth(s.handleAdminDownloadsList))
+	s.mux.HandleFunc("POST /api/admin/downloads", s.adminAuth(s.handleAdminDownloadsCreate))
+	s.mux.HandleFunc("POST /api/admin/downloads/cancel", s.adminAuth(s.handleAdminDownloadsCancel))
+	s.mux.HandleFunc("DELETE /api/admin/downloads", s.adminAuth(s.handleAdminDownloadsClear))
+	s.mux.HandleFunc("GET /api/admin/downloads/file", s.adminAuth(s.handleAdminDownloadsFile))
+	s.mux.HandleFunc("GET /api/admin/videos", s.adminAuth(s.handleAdminVideosList))
+	s.mux.HandleFunc("GET /api/admin/videos/stream", s.adminAuth(s.handleAdminVideoStream))
+	s.mux.HandleFunc("POST /api/admin/videos/rename", s.adminAuth(s.handleAdminVideoRename))
+	s.mux.HandleFunc("DELETE /api/admin/videos", s.adminAuth(s.handleAdminVideoDelete))
+	s.mux.HandleFunc("GET /api/admin/media/download", s.adminAuth(s.handleAdminMediaDownload))
+	s.mux.HandleFunc("GET /api/admin/playlists", s.adminAuth(s.handleAdminPlaylistsList))
+	s.mux.HandleFunc("POST /api/admin/playlists", s.adminAuth(s.handleAdminPlaylistsCreate))
+	s.mux.HandleFunc("POST /api/admin/playlists/update", s.adminAuth(s.handleAdminPlaylistsUpdate))
+	s.mux.HandleFunc("POST /api/admin/playlists/tracks", s.adminAuth(s.handleAdminPlaylistsAddTracks))
+	s.mux.HandleFunc("DELETE /api/admin/playlists/tracks", s.adminAuth(s.handleAdminPlaylistsRemoveTrack))
+	s.mux.HandleFunc("DELETE /api/admin/playlists", s.adminAuth(s.handleAdminPlaylistsDelete))
+	s.mux.HandleFunc("POST /api/admin/playlists/import", s.adminAuth(s.handleAdminPlaylistsImport))
 	s.mux.HandleFunc("GET /api/admin/settings", s.adminAuth(s.handleAdminSettingsGet))
 	s.mux.HandleFunc("POST /api/admin/settings", s.adminAuth(s.handleAdminSettingsSave))
 	s.mux.HandleFunc("GET /api/admin/devices", s.adminAuth(s.handleAdminDevicesGet))
@@ -682,6 +714,14 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	musicCount, musicBytes := s.lib.Stats()
+	videoCount, videoBytes := 0, int64(0)
+	if s.videoLib != nil {
+		videoCount, videoBytes = s.videoLib.Stats()
+	}
+	activeDownloads := 0
+	if s.dlMgr != nil {
+		activeDownloads = s.dlMgr.ActiveCount()
+	}
 	cookies := s.store.CookiesInfo()
 	_, _, activeDevices, pendingDevices, _ := s.devMgr.Snapshot()
 
@@ -708,6 +748,9 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"max_streams":             s.streamer.MaxStreams(),
 		"music_count":             musicCount,
 		"music_bytes":             musicBytes,
+		"video_count":             videoCount,
+		"video_bytes":             videoBytes,
+		"active_downloads":        activeDownloads,
 		"bridge_key":              cfg.BridgeKey,
 		"require_key_on_lan":      cfg.RequireKeyOnLAN,
 		"require_device_approval": cfg.RequireDeviceApproval,
@@ -947,6 +990,11 @@ func (s *Server) handleAdminUpdatesCheck(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleAdminUpdatesYtDlp(w http.ResponseWriter, r *http.Request) {
 	res := s.updater.UpdateYtDlp(r.Context())
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAdminUpdatesPot(w http.ResponseWriter, r *http.Request) {
+	res := s.updater.UpdatePot(r.Context())
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -1344,4 +1392,357 @@ func detectLANIP() string {
 		}
 	}
 	return "127.0.0.1"
+}
+
+// ===================== Downloads, Offline Video Library & Playlists =====================
+
+func (s *Server) handleAdminDownloadsInspect(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		URL string `json:"url"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	raw := strings.TrimSpace(body.URL)
+	if raw == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing url"})
+		return
+	}
+	if !security.ValidYouTubeID(raw) {
+		if err := security.ValidateExternalURL(raw); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	res, err := s.ytdlpMgr.InspectFormats(r.Context(), raw)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAdminDownloadsList(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"jobs": s.dlMgr.List(),
+	})
+}
+
+func (s *Server) handleAdminDownloadsCreate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		URL         string `json:"url"`
+		VideoID     string `json:"video_id"`
+		Title       string `json:"title"`
+		Quality     string `json:"quality"`
+		AutoBrowser bool   `json:"auto_browser"`
+		DeleteAfter bool   `json:"delete_after"`
+		Items       []struct {
+			URL     string `json:"url"`
+			VideoID string `json:"video_id"`
+			Title   string `json:"title"`
+		} `json:"items"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	if len(body.Items) > 0 {
+		reqs := make([]downloader.EnqueueRequest, 0, len(body.Items))
+		for _, it := range body.Items {
+			reqs = append(reqs, downloader.EnqueueRequest{
+				URL:         it.URL,
+				VideoID:     it.VideoID,
+				Title:       it.Title,
+				Quality:     body.Quality,
+				AutoBrowser: body.AutoBrowser,
+				DeleteAfter: body.DeleteAfter,
+			})
+		}
+		jobs, err := s.dlMgr.EnqueueBatch(reqs)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "jobs": jobs})
+		return
+	}
+	job, err := s.dlMgr.Enqueue(downloader.EnqueueRequest{
+		URL:         body.URL,
+		VideoID:     body.VideoID,
+		Title:       body.Title,
+		Quality:     body.Quality,
+		AutoBrowser: body.AutoBrowser,
+		DeleteAfter: body.DeleteAfter,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": job})
+}
+
+func (s *Server) handleAdminDownloadsCancel(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID string `json:"id"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil || strings.TrimSpace(body.ID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing id"})
+		return
+	}
+	ok := s.dlMgr.Cancel(strings.TrimSpace(body.ID))
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": ok})
+}
+
+func (s *Server) handleAdminDownloadsClear(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	removed := s.dlMgr.ClearCompleted(id)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed})
+}
+
+func (s *Server) handleAdminDownloadsFile(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	delAfter := r.URL.Query().Get("delete") == "1"
+	absPath, fileName, scope, err := s.dlMgr.ResolveJobFile(id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	serveDownloadAttachment(w, r, absPath, fileName)
+	if delAfter && r.Header.Get("Range") == "" {
+		if rmErr := os.Remove(absPath); rmErr == nil {
+			s.dlMgr.InvalidateTargetLibrary(scope)
+			s.dlMgr.ClearCompleted(id)
+			s.log.Info("removed NAS copy after local download: %s", fileName)
+		}
+	}
+}
+
+func (s *Server) handleAdminVideosList(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	writeJSON(w, http.StatusOK, s.videoLib.ListDetailed(q))
+}
+
+func (s *Server) handleAdminVideoStream(w http.ResponseWriter, r *http.Request) {
+	rel := strings.TrimSpace(r.URL.Query().Get("f"))
+	absPath, ok := s.videoLib.ResolveSafePath(rel)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "video not found"})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Accept-Ranges", "bytes")
+	http.ServeFile(w, r, absPath)
+}
+
+func (s *Server) handleAdminVideoRename(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID      string `json:"id"`
+		NewName string `json:"new_name"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	newID, err := s.videoLib.Rename(body.ID, body.NewName)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.log.Info("video renamed: %s -> %s", body.ID, newID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "new_id": newID})
+}
+
+func (s *Server) handleAdminVideoDelete(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing id"})
+		return
+	}
+	if err := s.videoLib.Delete(id); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	s.log.Info("video deleted: %s", id)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAdminMediaDownload(w http.ResponseWriter, r *http.Request) {
+	scope := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
+	rel := strings.TrimSpace(r.URL.Query().Get("f"))
+	delAfter := r.URL.Query().Get("delete") == "1"
+
+	lib := s.lib
+	if scope == "video" {
+		lib = s.videoLib
+	}
+	absPath, ok := lib.ResolveSafePath(rel)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "file not found"})
+		return
+	}
+	fileName := filepath.Base(absPath)
+	serveDownloadAttachment(w, r, absPath, fileName)
+	if delAfter && r.Header.Get("Range") == "" {
+		if rmErr := os.Remove(absPath); rmErr == nil {
+			lib.Invalidate()
+		}
+	}
+}
+
+func serveDownloadAttachment(w http.ResponseWriter, r *http.Request, absPath, fileName string) {
+	safe := strings.ReplaceAll(fileName, "\r", "")
+	safe = strings.ReplaceAll(safe, "\n", "")
+	safe = strings.ReplaceAll(safe, `"`, "'")
+	safe = strings.ReplaceAll(safe, "/", "_")
+	safe = strings.ReplaceAll(safe, "\\", "_")
+	safe = strings.TrimSpace(safe)
+	if safe == "" {
+		safe = "download"
+	}
+	encoded := url.PathEscape(safe)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, safe, encoded))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeFile(w, r, absPath)
+}
+
+func (s *Server) handleAdminPlaylistsList(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"playlists": s.plMgr.List(),
+	})
+}
+
+func (s *Server) handleAdminPlaylistsCreate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name   string            `json:"name"`
+		Kind   string            `json:"kind"`
+		Tracks []playlists.Track `json:"tracks"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	pl, err := s.plMgr.Create(body.Name, body.Kind, body.Tracks)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "playlist": pl})
+}
+
+func (s *Server) handleAdminPlaylistsUpdate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID            string            `json:"id"`
+		Name          string            `json:"name"`
+		Kind          string            `json:"kind"`
+		Tracks        []playlists.Track `json:"tracks"`
+		ReplaceTracks bool              `json:"replace_tracks"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	pl, err := s.plMgr.Update(body.ID, body.Name, body.Kind, body.Tracks, body.ReplaceTracks)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "playlist": pl})
+}
+
+func (s *Server) handleAdminPlaylistsAddTracks(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID     string            `json:"id"`
+		Tracks []playlists.Track `json:"tracks"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	pl, err := s.plMgr.AddTracks(body.ID, body.Tracks)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "playlist": pl})
+}
+
+func (s *Server) handleAdminPlaylistsRemoveTrack(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	uid := strings.TrimSpace(r.URL.Query().Get("uid"))
+	pl, err := s.plMgr.RemoveTrack(id, uid)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "playlist": pl})
+}
+
+func (s *Server) handleAdminPlaylistsDelete(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if err := s.plMgr.Delete(id); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAdminPlaylistsImport(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		URL        string `json:"url"`
+		PlaylistID string `json:"playlist_id"`
+		Name       string `json:"name"`
+		Kind       string `json:"kind"`
+		Limit      int    `json:"limit"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	rawURL := strings.TrimSpace(body.URL)
+	if err := security.ValidateExternalURL(rawURL); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	res, err := s.ytdlpMgr.ExtractPlaylist(r.Context(), rawURL, body.Limit)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	if len(res.Items) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "playlist has no playable YouTube videos"})
+		return
+	}
+	mode := "audio"
+	if strings.EqualFold(body.Kind, "video") {
+		mode = "video"
+	}
+	tracks := make([]playlists.Track, 0, len(res.Items))
+	for _, it := range res.Items {
+		tracks = append(tracks, playlists.Track{
+			Type:     "youtube",
+			Mode:     mode,
+			ID:       it.ID,
+			Title:    it.Title,
+			Channel:  it.Channel,
+			Duration: it.Duration,
+			Thumb:    it.Thumb,
+		})
+	}
+	var pl playlists.Playlist
+	if pid := strings.TrimSpace(body.PlaylistID); pid != "" {
+		pl, err = s.plMgr.AddTracks(pid, tracks)
+	} else {
+		name := strings.TrimSpace(body.Name)
+		if name == "" {
+			name = res.Title
+		}
+		pl, err = s.plMgr.Create(name, body.Kind, tracks)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.log.Info("imported YouTube playlist %q (%d tracks)", pl.Name, len(tracks))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "playlist": pl, "imported": len(tracks)})
 }

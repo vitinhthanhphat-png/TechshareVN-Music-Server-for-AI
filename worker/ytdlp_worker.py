@@ -188,6 +188,9 @@ def _send(payload):
 
 
 def _has_pot_plugin():
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg and os.path.isdir(os.path.join(xdg, "yt-dlp", "plugins", "bgutil-ytdlp-pot-provider", "yt_dlp_plugins")):
+        return True
     if os.path.isdir("/etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider/yt_dlp_plugins"):
         return True
     try:
@@ -501,12 +504,223 @@ def _handle_test_cookies(_req):
         _cleanup_temp(tmp_cookie)
 
 
+def _estimate_bytes(fmt, duration):
+    if not isinstance(fmt, dict):
+        return 0
+    for key in ("filesize", "filesize_approx"):
+        val = fmt.get(key)
+        if isinstance(val, (int, float)) and val > 0:
+            return int(val)
+    tbr = fmt.get("tbr")
+    if isinstance(tbr, (int, float)) and tbr > 0 and duration > 0:
+        return int(tbr * 1000 / 8 * duration)
+    return 0
+
+
+def _handle_extract_playlist(req):
+    raw_url = str(req.get("url") or "").strip()
+    if not raw_url:
+        raise ValueError("missing playlist url")
+    parsed = urllib.parse.urlparse(raw_url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError("only http/https URLs are supported")
+    try:
+        limit = int(req.get("limit") or 100)
+    except (TypeError, ValueError):
+        limit = 100
+    limit = max(1, min(200, limit))
+
+    opts = _base_opts()
+    opts["extract_flat"] = "in_playlist"
+    opts["playlistend"] = limit
+    opts.pop("noplaylist", None)
+    tmp_cookie, has_cookie = _snapshot_cookiefile()
+    if has_cookie:
+        opts["cookiefile"] = tmp_cookie
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(raw_url, download=False)
+    finally:
+        _cleanup_temp(tmp_cookie)
+
+    entries = (info or {}).get("entries") or []
+    items = []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        vid = str(e.get("id") or "").strip()
+        if not _valid_vid(vid):
+            continue
+        items.append({
+            "id": vid,
+            "title": e.get("title") or vid,
+            "channel": e.get("channel") or e.get("uploader") or "",
+            "duration": int(e.get("duration") or 0),
+            "thumb": f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
+        })
+        if len(items) >= limit:
+            break
+    return {
+        "title": (info or {}).get("title") or "YouTube Playlist",
+        "count": len(items),
+        "items": items,
+    }
+
+
+def _handle_inspect_formats(req):
+    raw = str(req.get("url") or "").strip()
+    if not raw:
+        raise ValueError("missing url or video id")
+    if _valid_vid(raw):
+        page_url = f"https://www.youtube.com/watch?v={raw}"
+        parsed = urllib.parse.urlparse(page_url)
+    else:
+        parsed = urllib.parse.urlparse(raw)
+        if parsed.scheme.lower() not in ("http", "https"):
+            raise ValueError("only http/https URLs are supported")
+        page_url = raw
+
+    qs = urllib.parse.parse_qs(parsed.query)
+    has_list = bool(qs.get("list"))
+    has_vid = bool(qs.get("v")) or ("youtu.be" in (parsed.hostname or "").lower())
+    is_pure_playlist = has_list and (not has_vid or parsed.path.lower().startswith("/playlist"))
+    playlist_url = f"https://www.youtube.com/playlist?list={qs['list'][0]}" if has_list else ""
+
+    if is_pure_playlist:
+        pl = _handle_extract_playlist({"url": page_url, "limit": 100})
+        return {
+            "is_playlist": True,
+            "has_playlist": True,
+            "playlist_url": playlist_url or page_url,
+            "playlist_title": pl.get("title") or "YouTube Playlist",
+            "items": pl.get("items") or [],
+            "formats": [],
+        }
+
+    opts = _base_opts()
+    opts["noplaylist"] = True
+    opts["extractor_args"] = {"youtube": {"player_client": ["web_safari", "mweb", "web", "tv_simply", "default"]}}
+    tmp_cookie, has_cookie = _snapshot_cookiefile()
+    if has_cookie:
+        opts["cookiefile"] = tmp_cookie
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(page_url, download=False)
+    finally:
+        _cleanup_temp(tmp_cookie)
+
+    if not info:
+        raise ValueError("failed to inspect video formats")
+
+    vid = str(info.get("id") or "")
+    title = str(info.get("title") or page_url)
+    channel = str(info.get("channel") or info.get("uploader") or "")
+    duration = int(info.get("duration") or 0)
+    thumb = f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg" if _valid_vid(vid) else str(info.get("thumbnail") or "")
+
+    best_audio_bytes = 0
+    fmts = info.get("formats") or []
+    for f in fmts:
+        if not isinstance(f, dict):
+            continue
+        if f.get("acodec") and f.get("acodec") != "none" and (not f.get("vcodec") or f.get("vcodec") == "none"):
+            sz = _estimate_bytes(f, duration)
+            if sz > best_audio_bytes:
+                best_audio_bytes = sz
+
+    def pick_tier(min_h, max_h):
+        best = None
+        for f in fmts:
+            if not isinstance(f, dict):
+                continue
+            vc = f.get("vcodec")
+            if not vc or vc == "none":
+                continue
+            h = int(f.get("height") or 0)
+            if h < min_h or h > max_h:
+                continue
+            sz = _estimate_bytes(f, duration)
+            tbr = float(f.get("tbr") or 0)
+            score = (h, tbr, sz)
+            if best is None or score > best[0]:
+                best = (score, f, h, sz)
+        return best
+
+    options = [
+        {
+            "quality": "mp3_192",
+            "label": "MP3 192 kbps (Lưu Kho nhạc)",
+            "target": "music",
+            "supported": True,
+            "height": 0,
+            "vcodec": "",
+            "est_bytes": int(192000 / 8 * duration) if duration > 0 else best_audio_bytes,
+        },
+        {
+            "quality": "mp3_320",
+            "label": "MP3 320 kbps (Chất lượng cao)",
+            "target": "music",
+            "supported": True,
+            "height": 0,
+            "vcodec": "",
+            "est_bytes": int(320000 / 8 * duration) if duration > 0 else best_audio_bytes,
+        },
+    ]
+
+    tiers = [
+        ("720p", "720p HD (MP4)", 680, 900),
+        ("1080p", "1080p · 1K Full HD (MP4)", 1000, 1250),
+        ("1440p", "1440p · 2K QHD (MP4)", 1350, 1700),
+        ("2160p", "2160p · 4K UHD (MP4)", 2000, 2600),
+    ]
+    for q_key, label, min_h, max_h in tiers:
+        picked = pick_tier(min_h, max_h)
+        if picked is not None:
+            _, pf, ph, psz = picked
+            has_audio = bool(pf.get("acodec") and pf.get("acodec") != "none")
+            est = psz if has_audio or psz == 0 else psz + best_audio_bytes
+            options.append({
+                "quality": q_key,
+                "label": label,
+                "target": "video",
+                "supported": True,
+                "height": ph,
+                "vcodec": str(pf.get("vcodec") or ""),
+                "est_bytes": est,
+            })
+        else:
+            options.append({
+                "quality": q_key,
+                "label": label,
+                "target": "video",
+                "supported": False,
+                "height": 0,
+                "vcodec": "",
+                "est_bytes": 0,
+            })
+
+    return {
+        "is_playlist": False,
+        "has_playlist": has_list,
+        "playlist_url": playlist_url,
+        "id": vid,
+        "url": page_url,
+        "title": title,
+        "channel": channel,
+        "duration": duration,
+        "thumb": thumb,
+        "formats": options,
+    }
+
+
 _HANDLERS = {
     "ping": _handle_ping,
     "search": _handle_search,
     "related": _handle_related,
     "resolve_audio": _handle_resolve_audio,
     "resolve_video": _handle_resolve_video,
+    "inspect_formats": _handle_inspect_formats,
+    "extract_playlist": _handle_extract_playlist,
     "test_cookies": _handle_test_cookies,
 }
 

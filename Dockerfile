@@ -15,7 +15,7 @@ COPY worker/ ./worker/
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG APP_VERSION=1.1.2
+ARG APP_VERSION=1.2.0
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath \
@@ -33,7 +33,7 @@ FROM brainicism/bgutil-ytdlp-pot-provider:2.0.2-deno AS pot-provider
 FROM debian:bookworm-slim
 
 ARG TARGETARCH
-ARG APP_VERSION=1.1.2
+ARG APP_VERSION=1.2.0
 
 LABEL org.opencontainers.image.title="TechshareVN - Music Server for AI" \
       org.opencontainers.image.description="Self-hosted music & YouTube streaming server for Phicomm R1 / Xiaozhi AI speakers" \
@@ -44,6 +44,7 @@ LABEL org.opencontainers.image.title="TechshareVN - Music Server for AI" \
 ENV DEBIAN_FRONTEND=noninteractive \
     DATA_DIR=/data \
     MUSIC_DIR=/data/music \
+    DOWNLOADS_DIR=/data/downloads \
     DENO_DIR=/data/runtime/deno \
     TZ=Asia/Ho_Chi_Minh
 
@@ -89,7 +90,7 @@ RUN python3 -m venv /opt/ytdlp-seed/.venv \
 COPY --from=builder /out/music-server /usr/local/bin/music-server
 
 RUN chmod 0755 /usr/local/bin/music-server \
-    && mkdir -p /data/music /data/config /data/bin /data/ytdlp /data/runtime
+    && mkdir -p /data/music /data/downloads /data/config /data/bin /data/ytdlp /data/runtime
 
 EXPOSE 8765
 

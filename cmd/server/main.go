@@ -23,9 +23,11 @@ import (
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/auth"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/config"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/devices"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/downloader"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/library"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/loghub"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/media"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/playlists"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/pot"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/radio"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/security"
@@ -123,8 +125,20 @@ func runServer(host string, port int) int {
 		log.Warn("ffmpeg not found in PATH; transcoding and muxed video will be unavailable")
 	}
 
-	potMgr := pot.NewManager(pot.DefaultDir, log)
+	potMgr := pot.NewManager(paths.PotDir, pot.DefaultDir, log)
 	defer potMgr.Close()
+	// Ensure the yt-dlp bgutil plugin directory matches whichever bgutil server dir is active.
+	xdgPluginDir := filepath.Join(paths.YtDlpDir, "xdg", "yt-dlp", "plugins", "bgutil-ytdlp-pot-provider")
+	sysPluginDir := "/etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider"
+	if potMgr.Dir() == paths.PotDir {
+		if fi, statErr := os.Stat(filepath.Join(xdgPluginDir, "yt_dlp_plugins")); statErr == nil && fi.IsDir() {
+			_ = os.RemoveAll(sysPluginDir)
+		}
+	} else if potMgr.Dir() == pot.DefaultDir {
+		if fi, statErr := os.Stat(xdgPluginDir); statErr == nil && fi.IsDir() {
+			_ = os.RemoveAll(xdgPluginDir)
+		}
+	}
 	if err := potMgr.Start(); err != nil {
 		log.Warn("pot server start error: %v", err)
 	}
@@ -140,6 +154,14 @@ func runServer(host string, port int) int {
 	}
 
 	lib := library.New(paths.MusicDir, log)
+	videoLib := library.NewVideoLibrary(paths.DownloadsDir, log)
+	dlMgr := downloader.NewManager(ytdlpMgr, lib, videoLib, ffmpegBin, log)
+	defer dlMgr.Close()
+	plMgr, err := playlists.NewManager(paths.PlaylistsFile)
+	if err != nil {
+		log.Warn("failed to load playlists (%s): %v", paths.PlaylistsFile, err)
+		plMgr, _ = playlists.NewManager(filepath.Join(paths.ConfigDir, "playlists-fallback.json"))
+	}
 	devMgr, err := devices.NewManager(paths.ConfigDir)
 	if err != nil {
 		log.Error("failed to initialize devices manager: %v", err)
@@ -154,7 +176,7 @@ func runServer(host string, port int) int {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	upd := updater.New(store, ytdlpMgr, log, func() {
+	upd := updater.New(store, ytdlpMgr, potMgr, log, func() {
 		select {
 		case exitCodeCh <- updater.RestartExitCode:
 		default:
@@ -162,7 +184,7 @@ func runServer(host string, port int) int {
 	})
 	upd.StartScheduler(ctx)
 
-	apiSrv := api.NewServer(store, authMgr, log, ytdlpMgr, streamer, lib, devMgr, radioSvc, upd, potMgr, ffmpegBin, port)
+	apiSrv := api.NewServer(store, authMgr, log, ytdlpMgr, streamer, lib, videoLib, dlMgr, plMgr, devMgr, radioSvc, upd, potMgr, ffmpegBin, port)
 	addr := fmt.Sprintf("%s:%d", host, port)
 	httpSrv := &http.Server{
 		Addr:              addr,

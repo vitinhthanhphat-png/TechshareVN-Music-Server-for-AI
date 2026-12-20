@@ -796,6 +796,7 @@ func (s *Streamer) streamAudioViaYtDlpPipe(w http.ResponseWriter, r *http.Reques
 	ytArgs := buildYtDlpPipeArgs("bestaudio[protocol^=m3u8]/best[protocol^=m3u8][acodec!=none]/bestaudio[ext=m4a]/bestaudio[acodec=opus]/18/bestaudio/best", vid, cookieTmp)
 	ytErrBuf := &limitedBuffer{max: 4096}
 	ytCmd := exec.CommandContext(r.Context(), pyBin, ytArgs...)
+	ytCmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+s.ytdlp.XDGConfigHome())
 	ytCmd.Stderr = ytErrBuf
 	ytOut, err := ytCmd.StdoutPipe()
 	if err != nil {
@@ -932,6 +933,7 @@ func (s *Streamer) streamVideoViaYtDlpPipe(w http.ResponseWriter, r *http.Reques
 	ytArgs := buildYtDlpPipeArgs(fmtSpec, vid, cookieTmp)
 	ytErrBuf := &limitedBuffer{max: 4096}
 	ytCmd := exec.CommandContext(r.Context(), pyBin, ytArgs...)
+	ytCmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+s.ytdlp.XDGConfigHome())
 	ytCmd.Stderr = ytErrBuf
 	ytOut, err := ytCmd.StdoutPipe()
 	if err != nil {

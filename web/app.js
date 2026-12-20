@@ -28,15 +28,37 @@
     activeDurationSec: 0,
     volume: 1,
     muted: false,
+    playQueue: [],
+    queueIndex: -1,
+    repeatMode: 'off', // 'off' | 'all' | 'one'
+    shuffle: false,
+    queueOpen: false,
     lastSearchQuery: '',
     ytResults: [],
     ytRelated: [],
     radioItems: [],
     radioLoaded: false,
-    // Library
+    // Library & Media Hub
+    libSubTab: 'music',
     musicItems: [],
     musicLoaded: false,
     musicQuery: '',
+    videoItems: [],
+    videoLoaded: false,
+    videoQuery: '',
+    renameTargetScope: 'music',
+    // Downloader
+    dlJobs: [],
+    dlPollTimer: null,
+    dlAutoTriggered: {},
+    dlInspectData: null,
+    dlModalInspect: null,
+    dlModalSelectedQuality: '',
+    // Playlists
+    playlists: [],
+    playlistsLoaded: false,
+    activePlaylistId: '',
+    plAddPendingTrack: null,
     // Cookies
     cookiesLoaded: false,
     // Updates
@@ -328,9 +350,12 @@
     });
   }
 
-  function openRenameModal(id, currentName) {
+  function openRenameModal(id, currentName, scope = 'music') {
     state.renameTargetId = id;
+    state.renameTargetScope = scope;
     const modal = $('rename-modal');
+    const titleEl = $('rename-modal-title');
+    if (titleEl) titleEl.textContent = scope === 'video' ? 'Đổi tên video' : 'Đổi tên bài hát';
     const input = $('rename-input');
     input.value = currentName || '';
     modal.classList.remove('hidden');
@@ -373,13 +398,18 @@
       const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
       setButtonLoading(submitBtn, true, 'Đang lưu...');
       try {
-        await apiJson('/api/admin/music/rename', {
+        const isVideo = state.renameTargetScope === 'video';
+        await apiJson(isVideo ? '/api/admin/videos/rename' : '/api/admin/music/rename', {
           method: 'POST',
           body: { id, new_name: newName },
         });
-        showToast('Đã đổi tên bài hát thành công.', 'success');
+        showToast(isVideo ? 'Đã đổi tên video thành công.' : 'Đã đổi tên bài hát thành công.', 'success');
         closeRenameModal();
-        loadMusicLibrary(state.musicQuery);
+        if (isVideo) {
+          loadVideoLibrary(state.videoQuery);
+        } else {
+          loadMusicLibrary(state.musicQuery);
+        }
       } catch (err) {
         showToast(`Đổi tên thất bại: ${err.message}`, 'error');
       } finally {
@@ -628,7 +658,7 @@
   /* -------------------------------------------------------------------------- */
 
   function switchTab(tabName) {
-    const valid = ['overview', 'devices', 'youtube', 'library', 'cookies', 'updates', 'settings'];
+    const valid = ['overview', 'devices', 'youtube', 'library', 'playlists', 'cookies', 'updates', 'settings'];
     if (!valid.includes(tabName)) tabName = 'overview';
     state.activeTab = tabName;
 
@@ -657,7 +687,14 @@
     } else if (tabName === 'youtube') {
       if (!state.radioLoaded) loadRadios('');
     } else if (tabName === 'library') {
-      if (!state.musicLoaded) loadMusicLibrary(state.musicQuery);
+      if (state.libSubTab === 'video') {
+        loadDownloadJobs();
+        if (!state.videoLoaded) loadVideoLibrary(state.videoQuery);
+      } else if (!state.musicLoaded) {
+        loadMusicLibrary(state.musicQuery);
+      }
+    } else if (tabName === 'playlists') {
+      loadPlaylists();
     } else if (tabName === 'cookies') {
       if (!state.cookiesLoaded) loadCookiesStatus();
     } else if (tabName === 'updates') {
@@ -740,10 +777,11 @@
       $('kpi-ytdlp-meta').textContent = d.github_repo ? `Repo: ${d.github_repo}` : 'Trích xuất YouTube';
 
       const depsEl = $('kpi-deps-status');
+      const potLabel = d.pot_ok ? (d.pot_version ? `POT: OK v${d.pot_version}` : 'POT: OK') : 'POT: Chưa bật';
       depsEl.innerHTML =
         `<span class="badge ${d.ffmpeg_ok ? 'badge--success' : 'badge--danger'}">ffmpeg: ${d.ffmpeg_ok ? 'OK' : 'Thiếu'}</span>` +
         `<span class="badge ${d.deno_ok ? 'badge--success' : 'badge--warning'}">deno: ${d.deno_ok ? 'OK' : 'Thiếu'}</span>` +
-        `<span class="badge ${d.pot_ok ? 'badge--success' : 'badge--warning'}">POT: ${d.pot_ok ? 'OK' : 'Chưa bật'}</span>`;
+        `<span class="badge ${d.pot_ok ? 'badge--success' : 'badge--warning'}">${escapeHtml(potLabel)}</span>`;
       $('kpi-deps-meta').textContent = d.ffmpeg_ok
         ? 'Sẵn sàng chuyển mã MP3/MP4'
         : 'Cần cài đặt ffmpeg để phát audio/video';
@@ -781,8 +819,15 @@
       $('kpi-streams').textContent = `${active} / ${maxS}`;
 
       const musicCount = Number(d.music_count) || 0;
-      $('kpi-music-count').textContent = `${musicCount} bài`;
-      $('kpi-music-bytes').textContent = `Dung lượng: ${formatBytes(d.music_bytes)}`;
+      const videoCount = Number(d.video_count) || 0;
+      $('kpi-music-count').textContent = videoCount > 0 ? `${musicCount} bài · ${videoCount} video` : `${musicCount} bài`;
+      $('kpi-music-bytes').textContent = `Dung lượng: ${formatBytes((Number(d.music_bytes) || 0) + (Number(d.video_bytes) || 0))}`;
+      const dlBadge = $('nav-dl-badge');
+      if (dlBadge) {
+        const activeDl = Number(d.active_downloads) || 0;
+        dlBadge.textContent = String(activeDl);
+        dlBadge.classList.toggle('hidden', activeDl <= 0);
+      }
 
       $('conn-lan-url').value = d.lan_url || window.location.origin;
       $('conn-ext-url').value = d.external_url_template || '--';
@@ -1024,9 +1069,13 @@
     if (state.playerMode === 'video' && item.type === 'youtube') {
       const q = encodeURIComponent(state.playerQuality || '480');
       el.src = `/stream.mp4?id=${encodeURIComponent(item.id)}&q=${q}${tParam}`;
+    } else if (state.playerMode === 'video' && item.type === 'library_video') {
+      el.src = `/api/admin/videos/stream?f=${encodeURIComponent(item.id)}`;
     } else if (state.playerMode === 'audio') {
       if (item.type === 'radio') {
         el.src = `/stream.mp3?url=${encodeURIComponent(item.url)}`;
+      } else if (item.type === 'library_audio') {
+        el.src = `/library/stream?f=${encodeURIComponent(item.id)}`;
       } else {
         el.src = `/stream.mp3?id=${encodeURIComponent(item.id)}${tParam}`;
       }
@@ -1095,6 +1144,24 @@
       durBadge.classList.add('hidden');
       state.playerMode = 'audio';
       state.activeDurationSec = 0;
+    } else if (item.type === 'library_audio') {
+      srcBadge.textContent = 'Nhạc offline';
+      srcBadge.className = 'badge badge--success';
+      liveBadge.classList.add('hidden');
+      const durText = formatDuration(item.duration);
+      durBadge.textContent = durText;
+      durBadge.classList.toggle('hidden', !durText);
+      state.playerMode = 'audio';
+      state.activeDurationSec = parseDurationSeconds(item.duration);
+    } else if (item.type === 'library_video') {
+      srcBadge.textContent = 'Video offline';
+      srcBadge.className = 'badge badge--success';
+      liveBadge.classList.add('hidden');
+      const durText = formatDuration(item.duration);
+      durBadge.textContent = durText;
+      durBadge.classList.toggle('hidden', !durText);
+      state.playerMode = 'video';
+      state.activeDurationSec = parseDurationSeconds(item.duration);
     } else {
       srcBadge.textContent = 'YouTube';
       srcBadge.className = 'badge badge--accent';
@@ -1108,12 +1175,15 @@
     // Mode buttons availability
     document.querySelectorAll('[data-player-mode]').forEach((btn) => {
       const m = btn.dataset.playerMode;
-      const disabled = item.type === 'radio' && m !== 'audio';
+      const disabled =
+        (item.type === 'radio' && m !== 'audio') ||
+        (item.type === 'library_audio' && m !== 'audio') ||
+        (item.type === 'library_video' && m !== 'video');
       btn.disabled = disabled;
       btn.classList.toggle('active', m === state.playerMode);
     });
 
-    $('player-quality-wrap').classList.toggle('hidden', state.playerMode !== 'video' || item.type === 'radio');
+    $('player-quality-wrap').classList.toggle('hidden', state.playerMode !== 'video' || item.type !== 'youtube');
 
     // Clear previous streams immediately before loading the new one
     clearMediaElements();
@@ -1127,7 +1197,7 @@
     audioWrap.classList.add('hidden');
     embedWrap.classList.add('hidden');
 
-    if (state.playerMode === 'video' && item.type === 'youtube') {
+    if (state.playerMode === 'video' && (item.type === 'youtube' || item.type === 'library_video')) {
       videoWrap.classList.remove('hidden');
       transport.classList.remove('hidden');
       fsBtn.classList.remove('hidden');
@@ -1161,6 +1231,145 @@
     }
 
     card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    renderQueueUI();
+  }
+
+  function playTrack(track) {
+    if (!track) return;
+    state.currentMedia = {
+      type: track.type || 'youtube',
+      id: track.id || '',
+      url: track.url || '',
+      title: track.title || track.id || 'Không rõ tiêu đề',
+      channel: track.channel || '',
+      source: track.source || '',
+      duration: track.duration || 0,
+      live: Boolean(track.live),
+    };
+    if (track.type === 'library_audio' || track.type === 'radio') {
+      state.playerMode = 'audio';
+    } else if (track.type === 'library_video') {
+      state.playerMode = 'video';
+    } else {
+      state.playerMode = track.mode === 'audio' ? 'audio' : 'video';
+    }
+    renderActivePlayer(0);
+    if (track.type === 'youtube' && track.id) {
+      loadRelatedVideos(track.id, state.lastSearchQuery || track.title || '');
+    }
+  }
+
+  function setPlayQueue(tracks, startIndex = 0) {
+    const arr = Array.isArray(tracks) ? tracks.filter(Boolean) : [];
+    state.playQueue = arr;
+    if (arr.length === 0) {
+      state.queueIndex = -1;
+      renderQueueUI();
+      return;
+    }
+    state.queueIndex = Math.max(0, Math.min(arr.length - 1, startIndex));
+    playTrack(arr[state.queueIndex]);
+  }
+
+  function addToPlayQueue(track) {
+    if (!track) return;
+    state.playQueue.push(track);
+    if (state.queueIndex < 0) {
+      state.queueIndex = state.playQueue.length - 1;
+    }
+    renderQueueUI();
+    showToast(`Đã thêm "${track.title || track.id}" vào hàng đợi.`, 'success', 2000);
+  }
+
+  function playNextTrack(auto = false) {
+    const q = state.playQueue;
+    if (q.length === 0) return;
+    if (auto && state.repeatMode === 'one') {
+      loadStreamAt(0);
+      return;
+    }
+    if (state.shuffle && q.length > 1) {
+      let nextIdx = state.queueIndex;
+      while (nextIdx === state.queueIndex) {
+        nextIdx = Math.floor(Math.random() * q.length);
+      }
+      state.queueIndex = nextIdx;
+      playTrack(q[nextIdx]);
+      return;
+    }
+    if (state.queueIndex + 1 < q.length) {
+      state.queueIndex += 1;
+      playTrack(q[state.queueIndex]);
+    } else if (state.repeatMode === 'all') {
+      state.queueIndex = 0;
+      playTrack(q[0]);
+    }
+  }
+
+  function playPrevTrack() {
+    const el = getActiveMediaEl();
+    if (el && (state.seekOffsetSec + (el.currentTime || 0)) > 5) {
+      loadStreamAt(0);
+      return;
+    }
+    const q = state.playQueue;
+    if (q.length === 0) return;
+    if (state.queueIndex > 0) {
+      state.queueIndex -= 1;
+    } else if (state.repeatMode === 'all') {
+      state.queueIndex = q.length - 1;
+    } else {
+      state.queueIndex = 0;
+    }
+    playTrack(q[state.queueIndex]);
+  }
+
+  function renderQueueUI() {
+    const cnt = $('player-queue-count');
+    const posBadge = $('player-queue-pos-badge');
+    const drawer = $('player-queue-drawer');
+    const list = $('player-queue-list');
+    const shuffleBtn = $('player-shuffle-btn');
+    const repeatBtn = $('player-repeat-btn');
+    const repeatBadge = $('player-repeat-badge');
+
+    if (cnt) cnt.textContent = String(state.playQueue.length);
+    if (posBadge) {
+      if (state.playQueue.length > 1 && state.queueIndex >= 0) {
+        posBadge.textContent = `${state.queueIndex + 1} / ${state.playQueue.length}`;
+        posBadge.classList.remove('hidden');
+      } else {
+        posBadge.classList.add('hidden');
+      }
+    }
+    if (shuffleBtn) shuffleBtn.classList.toggle('active', state.shuffle);
+    if (repeatBtn) {
+      repeatBtn.classList.toggle('active', state.repeatMode !== 'off');
+      repeatBtn.title = state.repeatMode === 'one'
+        ? 'Lặp lại: 1 bài'
+        : (state.repeatMode === 'all' ? 'Lặp lại: Danh sách' : 'Lặp lại: Tắt');
+    }
+    if (repeatBadge) repeatBadge.classList.toggle('hidden', state.repeatMode !== 'one');
+    if (drawer) drawer.classList.toggle('hidden', !state.queueOpen);
+    if (!list) return;
+
+    if (state.playQueue.length === 0) {
+      list.innerHTML = '<div class="muted small" style="padding:8px;">Hàng đợi trống.</div>';
+      return;
+    }
+    list.innerHTML = state.playQueue.map((tr, i) => {
+      const active = i === state.queueIndex ? ' active' : '';
+      const typeLabel = tr.type === 'library_audio' ? 'MP3' : (tr.type === 'library_video' ? 'Video NAS' : (tr.mode === 'audio' ? 'YT Audio' : 'YT Video'));
+      return `
+        <div class="queue-item${active}" data-q-idx="${i}">
+          <div class="queue-item-info">
+            <div class="queue-item-title">${i + 1}. ${escapeHtml(tr.title || tr.id || '')}</div>
+            <div class="queue-item-sub">${escapeHtml(typeLabel)}${tr.channel ? ' · ' + escapeHtml(tr.channel) : ''}</div>
+          </div>
+          <button type="button" class="btn btn--ghost btn--sm" data-q-remove="${i}" title="Bỏ khỏi hàng đợi">✕</button>
+        </div>
+      `;
+    }).join('');
   }
 
   function playYouTubeItem(item, mode = 'video') {
@@ -1210,8 +1419,10 @@
           <h3 class="video-title" title="${escapeHtml(item.title || '')}">${escapeHtml(item.title || 'Không rõ tiêu đề')}</h3>
           <div class="video-channel">${escapeHtml(item.channel || 'YouTube')}</div>
           <div class="video-actions">
-            <button type="button" class="btn btn--primary btn--sm" data-play-action="video">Xem Video</button>
-            <button type="button" class="btn btn--secondary btn--sm" data-play-action="audio">Nghe Audio</button>
+            <button type="button" class="btn btn--primary btn--sm" data-play-action="video">Xem</button>
+            <button type="button" class="btn btn--secondary btn--sm" data-play-action="audio">Audio</button>
+            <button type="button" class="btn btn--ghost btn--sm" data-card-action="download" title="Tải MP3 / 1K / 2K / 4K">⬇ Tải</button>
+            <button type="button" class="btn btn--ghost btn--sm" data-card-action="playlist" title="Thêm vào Playlist / Hàng đợi">+ PL</button>
           </div>
         </div>
       </article>
@@ -1474,12 +1685,60 @@
       syncVolumeUI();
     });
 
+    $('player-prev-btn')?.addEventListener('click', playPrevTrack);
+    $('player-next-btn')?.addEventListener('click', () => playNextTrack(false));
+    $('player-shuffle-btn')?.addEventListener('click', () => {
+      state.shuffle = !state.shuffle;
+      renderQueueUI();
+    });
+    $('player-repeat-btn')?.addEventListener('click', () => {
+      const order = ['off', 'all', 'one'];
+      state.repeatMode = order[(order.indexOf(state.repeatMode) + 1) % order.length];
+      renderQueueUI();
+    });
+    $('player-queue-toggle')?.addEventListener('click', () => {
+      state.queueOpen = !state.queueOpen;
+      renderQueueUI();
+    });
+    $('player-queue-clear')?.addEventListener('click', () => {
+      state.playQueue = [];
+      state.queueIndex = -1;
+      renderQueueUI();
+    });
+    $('player-queue-list')?.addEventListener('click', (e) => {
+      const rmBtn = e.target.closest('[data-q-remove]');
+      if (rmBtn) {
+        const idx = Number(rmBtn.dataset.qRemove);
+        if (Number.isFinite(idx) && idx >= 0 && idx < state.playQueue.length) {
+          state.playQueue.splice(idx, 1);
+          if (idx < state.queueIndex) state.queueIndex -= 1;
+          else if (idx === state.queueIndex && state.queueIndex >= state.playQueue.length) {
+            state.queueIndex = state.playQueue.length - 1;
+          }
+          renderQueueUI();
+        }
+        return;
+      }
+      const row = e.target.closest('[data-q-idx]');
+      if (!row) return;
+      const idx = Number(row.dataset.qIdx);
+      if (Number.isFinite(idx) && state.playQueue[idx]) {
+        state.queueIndex = idx;
+        playTrack(state.playQueue[idx]);
+      }
+    });
+
     [$('player-video'), $('player-audio')].forEach((mediaEl) => {
       if (!mediaEl) return;
       mediaEl.addEventListener('timeupdate', syncTimelineUI);
       mediaEl.addEventListener('play', syncTimelineUI);
       mediaEl.addEventListener('pause', syncTimelineUI);
-      mediaEl.addEventListener('ended', syncTimelineUI);
+      mediaEl.addEventListener('ended', () => {
+        syncTimelineUI();
+        if (mediaEl === getActiveMediaEl()) {
+          playNextTrack(true);
+        }
+      });
       mediaEl.addEventListener('waiting', () => {
         if (mediaEl === getActiveMediaEl()) setPlayerLoading(true, 'Đang đệm dữ liệu...');
       });
@@ -1503,17 +1762,46 @@
     });
 
     const handleGridClick = (e) => {
-      const btn = e.target.closest('[data-play-action]');
-      if (!btn) return;
-      const card = btn.closest('.video-card');
+      const card = e.target.closest('.video-card');
       if (!card) return;
       const listType = card.dataset.list;
       const idx = Number(card.dataset.index);
       const sourceList = listType === 'related' ? state.ytRelated : state.ytResults;
       const item = sourceList[idx];
-      if (item) {
-        playYouTubeItem(item, btn.dataset.playAction === 'audio' ? 'audio' : 'video');
+      if (!item) return;
+
+      const cardBtn = e.target.closest('[data-card-action]');
+      if (cardBtn) {
+        if (cardBtn.dataset.cardAction === 'download') {
+          openDownloadModal(item);
+        } else if (cardBtn.dataset.cardAction === 'playlist') {
+          openAddToPlaylistModal({
+            type: 'youtube',
+            mode: 'audio',
+            id: item.id,
+            title: item.title || item.id,
+            channel: item.channel || '',
+            duration: Number(item.duration) || 0,
+            thumb: item.thumb || '',
+          });
+        }
+        return;
       }
+
+      const btn = e.target.closest('[data-play-action]');
+      if (!btn) return;
+      const mode = btn.dataset.playAction === 'audio' ? 'audio' : 'video';
+      const queue = sourceList.map((it) => ({
+        type: 'youtube',
+        mode,
+        id: it.id,
+        title: it.title || it.id,
+        channel: it.channel || '',
+        duration: Number(it.duration) || 0,
+        thumb: it.thumb || '',
+        live: Boolean(it.live),
+      }));
+      setPlayQueue(queue, idx);
     };
 
     $('yt-results-grid').addEventListener('click', handleGridClick);
@@ -1537,24 +1825,18 @@
   /* -------------------------------------------------------------------------- */
 
   function stopLibraryPreview() {
-    const audio = $('lib-preview-audio');
-    if (audio) {
-      try { audio.pause(); } catch {}
-      audio.removeAttribute('src');
-      try { audio.load(); } catch {}
-    }
-    $('lib-preview-bar').classList.add('hidden');
+    // Unified into global persistent player.
   }
 
   function playLibraryPreview(item) {
     if (!item || !item.id) return;
-    stopMediaPlayer(); // avoid overlapping audio with YouTube player
-    const bar = $('lib-preview-bar');
-    const audio = $('lib-preview-audio');
-    $('lib-preview-title').textContent = item.title || item.id;
-    audio.src = `/library/stream?f=${encodeURIComponent(item.id)}`;
-    bar.classList.remove('hidden');
-    audio.play().catch(() => {});
+    playTrack({
+      type: 'library_audio',
+      mode: 'audio',
+      id: item.id,
+      title: item.title || item.id,
+      channel: item.artist || 'Nhạc offline',
+    });
   }
 
   async function loadMusicLibrary(query = '') {
@@ -1588,7 +1870,9 @@
           <td class="muted small">${escapeHtml(formatDateTime(item.mtime))}</td>
           <td class="col-actions">
             <div class="table-actions">
-              <button type="button" class="btn btn--secondary btn--sm" data-lib-action="play">Nghe thử</button>
+              <button type="button" class="btn btn--secondary btn--sm" data-lib-action="play">Nghe</button>
+              <a class="btn btn--ghost btn--sm" href="/api/admin/media/download?scope=music&f=${encodeURIComponent(item.id)}" title="Tải về máy local">⬇ Tải</a>
+              <button type="button" class="btn btn--ghost btn--sm" data-lib-action="playlist" title="Thêm vào Playlist">+ PL</button>
               <button type="button" class="btn btn--ghost btn--sm" data-lib-action="rename">Đổi tên</button>
               <button type="button" class="btn btn--danger-soft btn--sm" data-lib-action="delete">Xóa</button>
             </div>
@@ -1739,7 +2023,22 @@
       }
     });
 
-    $('lib-preview-close').addEventListener('click', stopLibraryPreview);
+    $('lib-preview-close')?.addEventListener('click', stopLibraryPreview);
+
+    $('lib-play-all-btn')?.addEventListener('click', () => {
+      if (state.musicItems.length === 0) {
+        showToast('Chưa có bài hát nào để phát.', 'warning');
+        return;
+      }
+      const q = state.musicItems.map((it) => ({
+        type: 'library_audio',
+        mode: 'audio',
+        id: it.id,
+        title: it.title || it.id,
+        channel: it.artist || 'Nhạc offline',
+      }));
+      setPlayQueue(q, 0);
+    });
 
     $('lib-search-form').addEventListener('submit', (e) => {
       e.preventDefault();
@@ -1759,9 +2058,24 @@
 
       const action = btn.dataset.libAction;
       if (action === 'play') {
-        playLibraryPreview(item);
+        const q = state.musicItems.map((it) => ({
+          type: 'library_audio',
+          mode: 'audio',
+          id: it.id,
+          title: it.title || it.id,
+          channel: it.artist || 'Nhạc offline',
+        }));
+        setPlayQueue(q, Number(row.dataset.musicIndex) || 0);
+      } else if (action === 'playlist') {
+        openAddToPlaylistModal({
+          type: 'library_audio',
+          mode: 'audio',
+          id: item.id,
+          title: item.title || item.id,
+          channel: item.artist || 'Nhạc offline',
+        });
       } else if (action === 'rename') {
-        openRenameModal(item.id, item.title || item.id);
+        openRenameModal(item.id, item.title || item.id, 'music');
       } else if (action === 'delete') {
         const ok = await confirmDialog({
           title: 'Xóa bài hát',
@@ -1966,8 +2280,44 @@
     $('btn-update-app').disabled = !u.app_update_available || Boolean(u.updating);
     $('btn-rollback-app').disabled = !u.has_previous || Boolean(u.updating);
 
+    // bgutil-pot card
+    const potCurrent = $('upd-pot-current');
+    const potLatest = $('upd-pot-latest');
+    const potBadge = $('pot-update-badge');
+    const potLink = $('upd-pot-release-link');
+    const potBtn = $('btn-update-pot');
+    if (potCurrent) potCurrent.textContent = u.pot_version || (u.pot_available ? 'Đã cài' : 'Chưa cài');
+    if (potLatest) potLatest.textContent = u.pot_latest || '--';
+    if (potBadge) {
+      if (!u.pot_available) {
+        potBadge.className = 'badge badge--neutral';
+        potBadge.textContent = 'Chưa cài';
+      } else if (u.pot_update_available) {
+        potBadge.className = 'badge badge--warning';
+        potBadge.textContent = 'Có bản mới';
+      } else if (u.pot_latest) {
+        potBadge.className = 'badge badge--success';
+        potBadge.textContent = 'Đã mới nhất';
+      } else {
+        potBadge.className = 'badge badge--neutral';
+        potBadge.textContent = 'Chưa kiểm tra';
+      }
+    }
+    if (potLink) {
+      const potRelUrl = safeUrl(u.pot_release_url, false);
+      if (potRelUrl) {
+        potLink.href = potRelUrl;
+        potLink.classList.remove('hidden');
+      } else {
+        potLink.classList.add('hidden');
+      }
+    }
+    if (potBtn) {
+      potBtn.disabled = !u.pot_available || Boolean(u.updating);
+    }
+
     // Update dot in sidebar
-    const hasAnyUpdate = Boolean(u.ytdlp_update_available || u.app_update_available);
+    const hasAnyUpdate = Boolean(u.ytdlp_update_available || u.app_update_available || u.pot_update_available);
     $('nav-update-dot').classList.toggle('hidden', !hasAnyUpdate);
 
     // Release notes (strictly textContent)
@@ -2009,7 +2359,7 @@
     try {
       const data = await apiJson('/api/admin/updates/check', { method: 'POST' });
       renderUpdatesStatus(data);
-      if (data && (data.ytdlp_update_available || data.app_update_available)) {
+      if (data && (data.ytdlp_update_available || data.app_update_available || data.pot_update_available)) {
         showToast('Phát hiện phiên bản cập nhật mới!', 'warning');
       } else {
         showToast('Mọi thành phần đều đang ở phiên bản mới nhất.', 'success');
@@ -2075,6 +2425,40 @@
 
     $('btn-check-ytdlp').addEventListener('click', (e) => checkUpdates(e.currentTarget));
     $('btn-check-app').addEventListener('click', (e) => checkUpdates(e.currentTarget));
+    $('btn-check-pot')?.addEventListener('click', (e) => checkUpdates(e.currentTarget));
+
+    $('btn-update-pot')?.addEventListener('click', async () => {
+      const ok = await confirmDialog({
+        title: 'Cập nhật bgutil-pot',
+        message: 'Hệ thống sẽ tải bản bgutil-ytdlp-pot-provider mới nhất, đồng bộ cả Server Deno và Plugin Python, tự kiểm tra rồi hot-restart (~20–60 giây). Tiếp tục?',
+        okText: 'Cập nhật ngay',
+        okClass: 'btn--primary',
+      });
+      if (!ok) return;
+      const btn = $('btn-update-pot');
+      const resultEl = $('pot-update-result');
+      setButtonLoading(btn, true, 'Đang cập nhật...');
+      setAlert(resultEl, '');
+      try {
+        const res = await apiJson('/api/admin/updates/pot', { method: 'POST' });
+        if (res && res.ok) {
+          const msg = `Cập nhật bgutil-pot thành công: ${res.old_version || '?'} → ${res.new_version || 'mới nhất'}.`;
+          setAlert(resultEl, msg, 'success');
+          showToast(msg, 'success');
+          loadUpdatesStatus();
+          loadDashboard({ silent: true });
+        } else {
+          const msg = `Cập nhật bgutil-pot thất bại: ${(res && res.error) || 'Không rõ lỗi'}`;
+          setAlert(resultEl, msg, 'danger');
+          showToast(msg, 'error');
+        }
+      } catch (err) {
+        setAlert(resultEl, `Lỗi cập nhật bgutil-pot: ${err.message}`, 'danger');
+        showToast(`Lỗi cập nhật bgutil-pot: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(btn, false);
+      }
+    });
 
     $('btn-update-ytdlp').addEventListener('click', async () => {
       const btn = $('btn-update-ytdlp');
@@ -2885,6 +3269,834 @@
   }
 
   /* -------------------------------------------------------------------------- */
+  /* Media Hub: Offline Videos, Downloader 1K/2K/4K & Local Save                */
+  /* -------------------------------------------------------------------------- */
+
+  function switchLibSubTab(sub) {
+    state.libSubTab = sub === 'video' ? 'video' : 'music';
+    document.querySelectorAll('[data-lib-subtab]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.libSubtab === state.libSubTab);
+    });
+    $('lib-subpanel-music')?.classList.toggle('hidden', state.libSubTab !== 'music');
+    $('lib-subpanel-video')?.classList.toggle('hidden', state.libSubTab !== 'video');
+    if (state.libSubTab === 'video') {
+      loadDownloadJobs();
+      if (!state.videoLoaded) loadVideoLibrary(state.videoQuery);
+    } else if (!state.musicLoaded) {
+      loadMusicLibrary(state.musicQuery);
+    }
+  }
+
+  function saveModeToFlags(mode) {
+    if (mode === 'both') return { auto_browser: true, delete_after: false };
+    if (mode === 'local') return { auto_browser: true, delete_after: true };
+    return { auto_browser: false, delete_after: false };
+  }
+
+  function triggerBrowserDownload(url) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    window.setTimeout(() => a.remove(), 2000);
+  }
+
+  async function loadVideoLibrary(query = '') {
+    state.videoQuery = String(query || '').trim();
+    const tbody = $('vid-table-body');
+    if (!tbody) return;
+    tbody.innerHTML = '<tr><td colspan="4" class="table-empty">Đang tải danh sách video...</td></tr>';
+    try {
+      const path = state.videoQuery
+        ? `/api/admin/videos?q=${encodeURIComponent(state.videoQuery)}`
+        : '/api/admin/videos';
+      const data = await apiJson(path);
+      state.videoLoaded = true;
+      const items = Array.isArray(data && data.items) ? data.items : [];
+      state.videoItems = items;
+      $('vid-total-count').textContent = String((data && data.total_count) ?? items.length);
+      $('vid-total-bytes').textContent = formatBytes((data && data.total_bytes) ?? 0);
+      if (items.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="4" class="table-empty">Chưa có video nào trong kho offline.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = items.map((item, idx) => `
+        <tr data-video-index="${idx}">
+          <td><strong>${escapeHtml(item.title || item.id || '')}</strong></td>
+          <td class="col-num mono">${escapeHtml(formatBytes(item.size))}</td>
+          <td class="muted small">${escapeHtml(formatDateTime(item.mtime))}</td>
+          <td class="col-actions">
+            <div class="table-actions">
+              <button type="button" class="btn btn--primary btn--sm" data-vid-action="play">Xem</button>
+              <a class="btn btn--ghost btn--sm" href="/api/admin/media/download?scope=video&f=${encodeURIComponent(item.id)}" title="Lưu về máy local">⬇ Tải</a>
+              <button type="button" class="btn btn--ghost btn--sm" data-vid-action="playlist">+ PL</button>
+              <button type="button" class="btn btn--ghost btn--sm" data-vid-action="rename">Đổi tên</button>
+              <button type="button" class="btn btn--danger-soft btn--sm" data-vid-action="delete">Xóa</button>
+            </div>
+          </td>
+        </tr>
+      `).join('');
+    } catch (err) {
+      if (err.status !== 401) {
+        tbody.innerHTML = `<tr><td colspan="4" class="table-empty text-danger">Lỗi tải kho video: ${escapeHtml(err.message)}</td></tr>`;
+      }
+    }
+  }
+
+  function renderDownloadJobs() {
+    const list = $('dl-jobs-list');
+    const badge = $('dl-active-badge');
+    const navBadge = $('nav-dl-badge');
+    if (!list) return;
+
+    const jobs = state.dlJobs || [];
+    const activeCount = jobs.filter((j) => j.status === 'queued' || j.status === 'downloading' || j.status === 'merging').length;
+    if (badge) {
+      badge.textContent = `${activeCount} đang tải`;
+      badge.className = activeCount > 0 ? 'badge badge--accent' : 'badge badge--neutral';
+    }
+    if (navBadge) {
+      navBadge.textContent = String(activeCount);
+      navBadge.classList.toggle('hidden', activeCount <= 0);
+    }
+
+    if (jobs.length === 0) {
+      list.innerHTML = '<div class="empty-state"><p>Chưa có tác vụ tải nào.</p></div>';
+      return;
+    }
+
+    const statusBadge = (st) => {
+      if (st === 'done') return '<span class="badge badge--success">Hoàn tất</span>';
+      if (st === 'error') return '<span class="badge badge--danger">Lỗi</span>';
+      if (st === 'canceled') return '<span class="badge badge--neutral">Đã hủy</span>';
+      if (st === 'merging') return '<span class="badge badge--warning">Đang ghép...</span>';
+      if (st === 'downloading') return '<span class="badge badge--accent">Đang tải</span>';
+      return '<span class="badge badge--neutral">Đang chờ</span>';
+    };
+
+    list.innerHTML = jobs.map((j) => {
+      const pct = Math.min(100, Math.max(0, Number(j.progress) || 0));
+      const isActive = j.status === 'queued' || j.status === 'downloading' || j.status === 'merging';
+      const metaParts = [j.quality.toUpperCase(), j.target === 'music' ? 'Kho nhạc MP3' : 'Kho Video'];
+      if (j.speed) metaParts.push(j.speed);
+      if (j.eta) metaParts.push(`ETA ${j.eta}`);
+      if (j.file_size > 0) metaParts.push(formatBytes(j.file_size));
+      if (j.delete_after) metaParts.push('Tự xóa NAS sau khi tải về máy');
+      const dlHref = `/api/admin/downloads/file?id=${encodeURIComponent(j.id)}${j.delete_after ? '&delete=1' : ''}`;
+      return `
+        <div class="dl-job-card" data-job-id="${escapeHtml(j.id)}">
+          <div class="dl-job-top">
+            <div class="dl-job-title" title="${escapeHtml(j.title || '')}">${escapeHtml(j.title || j.video_id || j.url)}</div>
+            ${statusBadge(j.status)}
+          </div>
+          ${isActive ? `<div class="progress-track"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div>` : ''}
+          <div class="dl-job-meta">
+            <span class="mono">${pct.toFixed(0)}%</span>
+            <span>${escapeHtml(metaParts.join(' · '))}</span>
+            ${j.error ? `<span class="text-danger">${escapeHtml(j.error)}</span>` : ''}
+          </div>
+          <div class="btn-row mt-8">
+            ${isActive ? `<button type="button" class="btn btn--danger-soft btn--sm" data-dl-cancel="${escapeHtml(j.id)}">Hủy</button>` : ''}
+            ${j.status === 'done' && !j.delete_after ? `<button type="button" class="btn btn--primary btn--sm" data-dl-play="${escapeHtml(j.id)}">▶ ${j.target === 'music' ? 'Nghe' : 'Xem'}</button>` : ''}
+            ${j.status === 'done' ? `<a class="btn btn--secondary btn--sm" href="${dlHref}">⬇ Lưu về máy</a>` : ''}
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function startDownloadPolling() {
+    if (state.dlPollTimer) return;
+    state.dlPollTimer = window.setInterval(() => {
+      loadDownloadJobs(true);
+    }, 2000);
+  }
+
+  function stopDownloadPolling() {
+    if (state.dlPollTimer) {
+      window.clearInterval(state.dlPollTimer);
+      state.dlPollTimer = null;
+    }
+  }
+
+  async function loadDownloadJobs(silent = false) {
+    try {
+      const data = await apiJson('/api/admin/downloads');
+      const prevMap = {};
+      (state.dlJobs || []).forEach((j) => { prevMap[j.id] = j.status; });
+      const jobs = Array.isArray(data && data.jobs) ? data.jobs : [];
+      state.dlJobs = jobs;
+
+      let shouldRefreshMusic = false;
+      let shouldRefreshVideo = false;
+      jobs.forEach((j) => {
+        if (j.status === 'done' && prevMap[j.id] && prevMap[j.id] !== 'done') {
+          if (j.target === 'music') shouldRefreshMusic = true;
+          else shouldRefreshVideo = true;
+          if (j.auto_browser && !state.dlAutoTriggered[j.id]) {
+            state.dlAutoTriggered[j.id] = true;
+            triggerBrowserDownload(`/api/admin/downloads/file?id=${encodeURIComponent(j.id)}${j.delete_after ? '&delete=1' : ''}`);
+          }
+          showToast(`Đã tải xong: ${j.title}`, 'success');
+        }
+      });
+      if (shouldRefreshMusic && state.musicLoaded) loadMusicLibrary(state.musicQuery);
+      if (shouldRefreshVideo && state.videoLoaded) loadVideoLibrary(state.videoQuery);
+
+      renderDownloadJobs();
+      const hasActive = jobs.some((j) => j.status === 'queued' || j.status === 'downloading' || j.status === 'merging');
+      if (hasActive) startDownloadPolling();
+      else stopDownloadPolling();
+    } catch (err) {
+      if (!silent && err.status !== 401) {
+        showToast(`Lỗi tải hàng đợi: ${err.message}`, 'error');
+      }
+    }
+  }
+
+  async function openDownloadModal(item) {
+    if (!item || !item.id) return;
+    const modal = $('dl-modal');
+    const body = $('dl-modal-body');
+    const sub = $('dl-modal-subtitle');
+    const submitBtn = $('dl-modal-submit');
+    state.dlModalInspect = null;
+    state.dlModalSelectedQuality = '';
+    sub.textContent = item.title || item.id;
+    body.innerHTML = '<div class="empty-state"><div class="spinner" style="margin:0 auto;"></div><p class="mt-8">Đang quét chất lượng 1K / 2K / 4K...</p></div>';
+    submitBtn.disabled = true;
+    modal.classList.remove('hidden');
+
+    try {
+      const data = await apiJson('/api/admin/downloads/inspect', {
+        method: 'POST',
+        body: { url: `https://www.youtube.com/watch?v=${item.id}` },
+      });
+      state.dlModalInspect = data;
+      const fmts = Array.isArray(data.formats) ? data.formats : [];
+      const defaultFmt = fmts.find((f) => f.supported && f.quality === '1080p')
+        || fmts.find((f) => f.supported && f.quality === '720p')
+        || fmts.find((f) => f.supported);
+      state.dlModalSelectedQuality = defaultFmt ? defaultFmt.quality : '';
+
+      body.innerHTML = `
+        <div class="dl-format-grid">
+          ${fmts.map((f) => `
+            <button type="button" class="dl-format-btn${f.quality === state.dlModalSelectedQuality ? ' selected' : ''}" data-dl-fmt="${escapeHtml(f.quality)}" ${f.supported ? '' : 'disabled'}>
+              <span class="dl-format-label">${escapeHtml(f.label)}</span>
+              <span class="dl-format-meta">${f.supported ? (f.est_bytes > 0 ? `≈ ${escapeHtml(formatBytes(f.est_bytes))}` : 'Hỗ trợ') : 'Video không hỗ trợ'}</span>
+            </button>
+          `).join('')}
+        </div>
+      `;
+      submitBtn.disabled = !state.dlModalSelectedQuality;
+    } catch (err) {
+      body.innerHTML = `<div class="alert alert--danger">Không thể quét định dạng: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function renderDlInspectPanel(data) {
+    const box = $('dl-inspect-result');
+    if (!box) return;
+    if (!data) {
+      box.classList.add('hidden');
+      box.innerHTML = '';
+      return;
+    }
+    box.classList.remove('hidden');
+
+    if (data.is_playlist) {
+      const items = Array.isArray(data.items) ? data.items : [];
+      box.innerHTML = `
+        <div class="card-header" style="margin-bottom:8px;">
+          <div>
+            <strong>${escapeHtml(data.playlist_title || 'YouTube Playlist')}</strong>
+            <div class="muted small">${items.length} video</div>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn btn--secondary btn--sm" id="dl-pl-import-btn">+ Nhập vào tab Playlist</button>
+          </div>
+        </div>
+        <div class="toolbar mt-8">
+          <select id="dl-pl-quality" class="select select--sm" style="width:auto">
+            <option value="mp3_192">MP3 192 kbps (Kho nhạc)</option>
+            <option value="mp3_320">MP3 320 kbps (Kho nhạc)</option>
+            <option value="720p">720p HD (MP4)</option>
+            <option value="1080p" selected>1080p · 1K Full HD</option>
+            <option value="1440p">1440p · 2K QHD</option>
+            <option value="2160p">2160p · 4K UHD</option>
+          </select>
+          <select id="dl-pl-savemode" class="select select--sm" style="width:auto">
+            <option value="nas">Lưu vào NAS</option>
+            <option value="both">Lưu NAS + Tải về máy local</option>
+          </select>
+          <button type="button" class="btn btn--primary btn--sm" id="dl-pl-start-btn">Tải mục đã chọn</button>
+          <button type="button" class="btn btn--ghost btn--sm" id="dl-pl-toggle-all">Bỏ chọn hết</button>
+        </div>
+        <div class="dl-pl-checklist">
+          ${items.map((it, i) => `
+            <label class="dl-pl-row">
+              <input type="checkbox" class="dl-pl-check" value="${i}" checked>
+              <span class="truncate" style="flex:1">${escapeHtml(it.title || it.id)}</span>
+              <span class="muted small mono">${escapeHtml(formatDuration(it.duration))}</span>
+            </label>
+          `).join('')}
+        </div>
+      `;
+      return;
+    }
+
+    const fmts = Array.isArray(data.formats) ? data.formats : [];
+    const defaultFmt = fmts.find((f) => f.supported && f.quality === '1080p')
+      || fmts.find((f) => f.supported && f.quality === '720p')
+      || fmts.find((f) => f.supported);
+    const selectedQ = defaultFmt ? defaultFmt.quality : '';
+    const thumb = safeUrl(data.thumb, true);
+    box.dataset.selectedQuality = selectedQ;
+    box.innerHTML = `
+      <div class="dl-inspect-head">
+        ${thumb ? `<img class="dl-inspect-thumb" src="${escapeHtml(thumb)}" alt="">` : ''}
+        <div style="min-width:0;flex:1">
+          <div style="font-weight:700">${escapeHtml(data.title || data.url)}</div>
+          <div class="muted small">${escapeHtml(data.channel || 'YouTube')} ${data.duration ? '· ' + escapeHtml(formatDuration(data.duration)) : ''}</div>
+        </div>
+      </div>
+      <div class="dl-format-grid">
+        ${fmts.map((f) => `
+          <button type="button" class="dl-format-btn${f.quality === selectedQ ? ' selected' : ''}" data-inline-fmt="${escapeHtml(f.quality)}" ${f.supported ? '' : 'disabled'}>
+            <span class="dl-format-label">${escapeHtml(f.label)}</span>
+            <span class="dl-format-meta">${f.supported ? (f.est_bytes > 0 ? `≈ ${escapeHtml(formatBytes(f.est_bytes))}` : 'Hỗ trợ') : 'Video không hỗ trợ'}</span>
+          </button>
+        `).join('')}
+      </div>
+      <div class="toolbar mt-12">
+        <select id="dl-inline-savemode" class="select select--sm" style="width:auto">
+          <option value="nas">Lưu vào NAS</option>
+          <option value="both">Lưu NAS + Tự tải về máy local</option>
+          <option value="local">Chỉ tải về máy local (xóa bản NAS)</option>
+        </select>
+        <button type="button" class="btn btn--primary btn--sm" id="dl-inline-start-btn" ${selectedQ ? '' : 'disabled'}>Bắt đầu tải</button>
+      </div>
+    `;
+  }
+
+  function bindMediaHub() {
+    document.querySelectorAll('[data-lib-subtab]').forEach((btn) => {
+      btn.addEventListener('click', () => switchLibSubTab(btn.dataset.libSubtab));
+    });
+
+    $('dl-inspect-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const url = $('dl-url-input').value.trim();
+      if (!url) {
+        showToast('Vui lòng dán link YouTube video hoặc playlist.', 'warning');
+        return;
+      }
+      const btn = $('dl-inspect-btn');
+      setButtonLoading(btn, true, 'Đang phân tích...');
+      try {
+        const data = await apiJson('/api/admin/downloads/inspect', {
+          method: 'POST',
+          body: { url },
+        });
+        state.dlInspectData = data;
+        renderDlInspectPanel(data);
+      } catch (err) {
+        showToast(`Phân tích thất bại: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(btn, false);
+      }
+    });
+
+    $('dl-inspect-result')?.addEventListener('click', async (e) => {
+      const box = $('dl-inspect-result');
+      const fmtBtn = e.target.closest('[data-inline-fmt]');
+      if (fmtBtn && !fmtBtn.disabled) {
+        box.dataset.selectedQuality = fmtBtn.dataset.inlineFmt;
+        box.querySelectorAll('[data-inline-fmt]').forEach((b) => b.classList.toggle('selected', b === fmtBtn));
+        return;
+      }
+      if (e.target.id === 'dl-inline-start-btn' && state.dlInspectData && !state.dlInspectData.is_playlist) {
+        const quality = box.dataset.selectedQuality;
+        if (!quality) return;
+        const flags = saveModeToFlags($('dl-inline-savemode').value);
+        try {
+          await apiJson('/api/admin/downloads', {
+            method: 'POST',
+            body: {
+              url: state.dlInspectData.url,
+              video_id: state.dlInspectData.id,
+              title: state.dlInspectData.title,
+              quality,
+              ...flags,
+            },
+          });
+          showToast('Đã thêm vào hàng đợi tải xuống!', 'success');
+          loadDownloadJobs();
+        } catch (err) {
+          showToast(`Không thể tạo tác vụ tải: ${err.message}`, 'error');
+        }
+        return;
+      }
+      if (e.target.id === 'dl-pl-toggle-all') {
+        const checks = Array.from(box.querySelectorAll('.dl-pl-check'));
+        const allChecked = checks.every((c) => c.checked);
+        checks.forEach((c) => { c.checked = !allChecked; });
+        e.target.textContent = allChecked ? 'Chọn tất cả' : 'Bỏ chọn hết';
+        return;
+      }
+      if (e.target.id === 'dl-pl-start-btn' && state.dlInspectData && state.dlInspectData.is_playlist) {
+        const quality = $('dl-pl-quality').value;
+        const flags = saveModeToFlags($('dl-pl-savemode').value);
+        const selected = Array.from(box.querySelectorAll('.dl-pl-check:checked'))
+          .map((c) => state.dlInspectData.items[Number(c.value)])
+          .filter(Boolean)
+          .map((it) => ({
+            url: `https://www.youtube.com/watch?v=${it.id}`,
+            video_id: it.id,
+            title: it.title || it.id,
+          }));
+        if (selected.length === 0) {
+          showToast('Hãy chọn ít nhất 1 video.', 'warning');
+          return;
+        }
+        try {
+          await apiJson('/api/admin/downloads', {
+            method: 'POST',
+            body: { items: selected, quality, ...flags },
+          });
+          showToast(`Đã thêm ${selected.length} mục vào hàng đợi tải!`, 'success');
+          loadDownloadJobs();
+        } catch (err) {
+          showToast(`Tải playlist thất bại: ${err.message}`, 'error');
+        }
+        return;
+      }
+      if (e.target.id === 'dl-pl-import-btn' && state.dlInspectData && state.dlInspectData.is_playlist) {
+        const q = $('dl-pl-quality')?.value || 'mp3_192';
+        const kind = q.startsWith('mp3_') ? 'audio' : 'video';
+        try {
+          await apiJson('/api/admin/playlists/import', {
+            method: 'POST',
+            body: { url: state.dlInspectData.playlist_url, name: state.dlInspectData.playlist_title, kind },
+          });
+          showToast('Đã nhập Playlist YouTube thành công!', 'success');
+          state.playlistsLoaded = false;
+        } catch (err) {
+          showToast(`Nhập Playlist thất bại: ${err.message}`, 'error');
+        }
+      }
+    });
+
+    $('dl-refresh-btn')?.addEventListener('click', () => loadDownloadJobs());
+    $('dl-clear-done-btn')?.addEventListener('click', async () => {
+      try {
+        await apiJson('/api/admin/downloads', { method: 'DELETE' });
+        loadDownloadJobs();
+      } catch (err) {
+        showToast(`Lỗi dọn hàng đợi: ${err.message}`, 'error');
+      }
+    });
+
+    $('dl-jobs-list')?.addEventListener('click', async (e) => {
+      const cancelBtn = e.target.closest('[data-dl-cancel]');
+      if (cancelBtn) {
+        try {
+          await apiJson('/api/admin/downloads/cancel', { method: 'POST', body: { id: cancelBtn.dataset.dlCancel } });
+          loadDownloadJobs();
+        } catch (err) {
+          showToast(`Hủy tải lỗi: ${err.message}`, 'error');
+        }
+        return;
+      }
+      const playBtn = e.target.closest('[data-dl-play]');
+      if (playBtn) {
+        const job = (state.dlJobs || []).find((j) => j.id === playBtn.dataset.dlPlay);
+        if (job && job.file_rel) {
+          playTrack({
+            type: job.target === 'music' ? 'library_audio' : 'library_video',
+            mode: job.target === 'music' ? 'audio' : 'video',
+            id: job.file_rel,
+            title: job.title || job.file_name,
+            channel: job.target === 'music' ? 'Nhạc offline' : 'Video offline',
+          });
+        }
+      }
+    });
+
+    // Video library events
+    $('vid-search-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      loadVideoLibrary($('vid-search-input').value);
+    });
+    $('vid-refresh-btn')?.addEventListener('click', () => loadVideoLibrary($('vid-search-input').value));
+    $('vid-play-all-btn')?.addEventListener('click', () => {
+      if (state.videoItems.length === 0) {
+        showToast('Chưa có video offline nào.', 'warning');
+        return;
+      }
+      setPlayQueue(state.videoItems.map((it) => ({
+        type: 'library_video',
+        mode: 'video',
+        id: it.id,
+        title: it.title || it.id,
+        channel: 'Video offline',
+      })), 0);
+    });
+    $('vid-table-body')?.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-vid-action]');
+      if (!btn) return;
+      const row = btn.closest('tr[data-video-index]');
+      if (!row) return;
+      const idx = Number(row.dataset.videoIndex);
+      const item = state.videoItems[idx];
+      if (!item) return;
+      const action = btn.dataset.vidAction;
+      if (action === 'play') {
+        setPlayQueue(state.videoItems.map((it) => ({
+          type: 'library_video',
+          mode: 'video',
+          id: it.id,
+          title: it.title || it.id,
+          channel: 'Video offline',
+        })), idx);
+      } else if (action === 'playlist') {
+        openAddToPlaylistModal({
+          type: 'library_video',
+          mode: 'video',
+          id: item.id,
+          title: item.title || item.id,
+          channel: 'Video offline',
+        });
+      } else if (action === 'rename') {
+        openRenameModal(item.id, item.title || item.id, 'video');
+      } else if (action === 'delete') {
+        const ok = await confirmDialog({
+          title: 'Xóa video offline',
+          message: `Bạn có chắc muốn xóa "${item.title || item.id}" khỏi NAS?`,
+          okText: 'Xóa video',
+          okClass: 'btn--danger',
+        });
+        if (!ok) return;
+        try {
+          await apiJson(`/api/admin/videos?id=${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+          showToast('Đã xóa video.', 'success');
+          loadVideoLibrary(state.videoQuery);
+          loadDashboard({ silent: true });
+        } catch (err) {
+          showToast(`Xóa thất bại: ${err.message}`, 'error');
+        }
+      }
+    });
+
+    // Download modal events
+    const closeDlModal = () => $('dl-modal')?.classList.add('hidden');
+    $('dl-modal-close')?.addEventListener('click', closeDlModal);
+    $('dl-modal-cancel')?.addEventListener('click', closeDlModal);
+    $('dl-modal-body')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-dl-fmt]');
+      if (!btn || btn.disabled) return;
+      state.dlModalSelectedQuality = btn.dataset.dlFmt;
+      $('dl-modal-body').querySelectorAll('[data-dl-fmt]').forEach((b) => b.classList.toggle('selected', b === btn));
+      $('dl-modal-submit').disabled = false;
+    });
+    $('dl-modal-submit')?.addEventListener('click', async () => {
+      if (!state.dlModalInspect || !state.dlModalSelectedQuality) return;
+      const flags = saveModeToFlags($('dl-modal-savemode').value);
+      const submitBtn = $('dl-modal-submit');
+      setButtonLoading(submitBtn, true, 'Đang gửi...');
+      try {
+        await apiJson('/api/admin/downloads', {
+          method: 'POST',
+          body: {
+            url: state.dlModalInspect.url,
+            video_id: state.dlModalInspect.id,
+            title: state.dlModalInspect.title,
+            quality: state.dlModalSelectedQuality,
+            ...flags,
+          },
+        });
+        closeDlModal();
+        showToast('Đã thêm vào hàng đợi tải! Xem tiến độ ở Kho Media → Kho Video.', 'success');
+        loadDownloadJobs(true);
+      } catch (err) {
+        showToast(`Lỗi tải xuống: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(submitBtn, false);
+      }
+    });
+  }
+
+  /* -------------------------------------------------------------------------- */
+  /* Playlists (MP3 + Video)                                                    */
+  /* -------------------------------------------------------------------------- */
+
+  async function loadPlaylists() {
+    try {
+      const data = await apiJson('/api/admin/playlists');
+      state.playlistsLoaded = true;
+      state.playlists = Array.isArray(data && data.playlists) ? data.playlists : [];
+      if (state.activePlaylistId && !state.playlists.some((p) => p.id === state.activePlaylistId)) {
+        state.activePlaylistId = state.playlists[0] ? state.playlists[0].id : '';
+      } else if (!state.activePlaylistId && state.playlists.length > 0) {
+        state.activePlaylistId = state.playlists[0].id;
+      }
+      renderPlaylists();
+    } catch (err) {
+      if (err.status !== 401) {
+        showToast(`Không thể tải playlist: ${err.message}`, 'error');
+      }
+    }
+  }
+
+  function renderPlaylists() {
+    const side = $('pl-sidebar-list');
+    const titleEl = $('pl-detail-title');
+    const metaEl = $('pl-detail-meta');
+    const actionsEl = $('pl-detail-actions');
+    const tracksEl = $('pl-tracks-list');
+    if (!side || !tracksEl) return;
+
+    if (state.playlists.length === 0) {
+      side.innerHTML = '<div class="empty-state"><p>Chưa có playlist nào.</p></div>';
+      titleEl.textContent = 'Chọn một playlist';
+      metaEl.textContent = 'Tạo mới hoặc nhập từ link YouTube Playlist ở trên.';
+      actionsEl.classList.add('hidden');
+      tracksEl.innerHTML = '<div class="empty-state"><p>Chưa có nội dung.</p></div>';
+      return;
+    }
+
+    side.innerHTML = state.playlists.map((pl) => `
+      <button type="button" class="pl-nav-item${pl.id === state.activePlaylistId ? ' active' : ''}" data-pl-select="${escapeHtml(pl.id)}">
+        <span class="pl-nav-title">${escapeHtml(pl.name)}</span>
+        <span class="badge badge--neutral">${(pl.tracks || []).length}</span>
+      </button>
+    `).join('');
+
+    const active = state.playlists.find((p) => p.id === state.activePlaylistId) || state.playlists[0];
+    if (!active) return;
+    titleEl.textContent = active.name;
+    const kindLabel = active.kind === 'audio' ? 'Nhạc MP3' : (active.kind === 'video' ? 'Video' : 'Hỗn hợp');
+    metaEl.textContent = `${kindLabel} · ${(active.tracks || []).length} mục`;
+    actionsEl.classList.remove('hidden');
+
+    const tracks = active.tracks || [];
+    if (tracks.length === 0) {
+      tracksEl.innerHTML = '<div class="empty-state"><p>Playlist này chưa có bài nào. Bấm "+ PL" từ YouTube hoặc Kho Media để thêm.</p></div>';
+      return;
+    }
+    tracksEl.innerHTML = tracks.map((tr, i) => {
+      const tLabel = tr.type === 'library_audio' ? 'MP3' : (tr.type === 'library_video' ? 'Video NAS' : (tr.mode === 'audio' ? 'YT Audio' : 'YT Video'));
+      return `
+        <div class="pl-track-row" data-tr-idx="${i}">
+          <div class="pl-track-info" data-tr-play="${i}">
+            <div class="pl-track-title">${i + 1}. ${escapeHtml(tr.title || tr.id)}</div>
+            <div class="pl-track-sub">${escapeHtml(tLabel)}${tr.channel ? ' · ' + escapeHtml(tr.channel) : ''}${tr.duration ? ' · ' + escapeHtml(formatDuration(tr.duration)) : ''}</div>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn btn--ghost btn--sm" data-tr-up="${i}" ${i === 0 ? 'disabled' : ''}>↑</button>
+            <button type="button" class="btn btn--ghost btn--sm" data-tr-down="${i}" ${i === tracks.length - 1 ? 'disabled' : ''}>↓</button>
+            <button type="button" class="btn btn--danger-soft btn--sm" data-tr-del="${escapeHtml(tr.uid)}">✕</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  async function openAddToPlaylistModal(track) {
+    state.plAddPendingTrack = track;
+    $('pl-add-modal-track').textContent = track.title || track.id;
+    $('pl-add-new-name').value = '';
+    $('pl-add-modal').classList.remove('hidden');
+    if (!state.playlistsLoaded) {
+      await loadPlaylists();
+    }
+    const list = $('pl-add-list');
+    if (state.playlists.length === 0) {
+      list.innerHTML = '<p class="muted small">Chưa có playlist nào. Hãy tạo mới bên dưới.</p>';
+    } else {
+      list.innerHTML = state.playlists.map((pl) => `
+        <button type="button" class="pl-pick-btn" data-pick-pl="${escapeHtml(pl.id)}">
+          <span>${escapeHtml(pl.name)}</span>
+          <span class="badge badge--neutral">${(pl.tracks || []).length}</span>
+        </button>
+      `).join('');
+    }
+  }
+
+  function bindPlaylists() {
+    const closeAddModal = () => {
+      $('pl-add-modal')?.classList.add('hidden');
+      state.plAddPendingTrack = null;
+    };
+    $('pl-add-modal-close')?.addEventListener('click', closeAddModal);
+    $('pl-add-queue-btn')?.addEventListener('click', () => {
+      if (state.plAddPendingTrack) addToPlayQueue(state.plAddPendingTrack);
+      closeAddModal();
+    });
+    $('pl-add-list')?.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-pick-pl]');
+      if (!btn || !state.plAddPendingTrack) return;
+      try {
+        await apiJson('/api/admin/playlists/tracks', {
+          method: 'POST',
+          body: { id: btn.dataset.pickPl, tracks: [state.plAddPendingTrack] },
+        });
+        showToast('Đã thêm vào Playlist!', 'success');
+        closeAddModal();
+        loadPlaylists();
+      } catch (err) {
+        showToast(`Lỗi thêm vào Playlist: ${err.message}`, 'error');
+      }
+    });
+    $('pl-add-new-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = $('pl-add-new-name').value.trim();
+      if (!name || !state.plAddPendingTrack) return;
+      try {
+        await apiJson('/api/admin/playlists', {
+          method: 'POST',
+          body: { name, kind: state.plAddPendingTrack.mode === 'video' ? 'video' : 'mixed', tracks: [state.plAddPendingTrack] },
+        });
+        showToast(`Đã tạo playlist "${name}" và thêm bài!`, 'success');
+        closeAddModal();
+        loadPlaylists();
+      } catch (err) {
+        showToast(`Tạo playlist lỗi: ${err.message}`, 'error');
+      }
+    });
+
+    $('pl-create-btn')?.addEventListener('click', async () => {
+      const name = window.prompt('Nhập tên Playlist mới:');
+      if (!name || !name.trim()) return;
+      try {
+        const res = await apiJson('/api/admin/playlists', {
+          method: 'POST',
+          body: { name: name.trim(), kind: 'mixed', tracks: [] },
+        });
+        if (res.playlist && res.playlist.id) state.activePlaylistId = res.playlist.id;
+        showToast('Đã tạo Playlist mới!', 'success');
+        loadPlaylists();
+      } catch (err) {
+        showToast(`Tạo playlist lỗi: ${err.message}`, 'error');
+      }
+    });
+
+    $('pl-import-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const url = $('pl-import-url').value.trim();
+      const kind = $('pl-import-kind').value;
+      if (!url) return;
+      const btn = $('pl-import-btn');
+      setButtonLoading(btn, true, 'Đang nhập...');
+      try {
+        const res = await apiJson('/api/admin/playlists/import', {
+          method: 'POST',
+          body: { url, kind },
+        });
+        $('pl-import-url').value = '';
+        if (res.playlist && res.playlist.id) state.activePlaylistId = res.playlist.id;
+        showToast(`Đã nhập ${res.imported || 0} mục từ YouTube!`, 'success');
+        loadPlaylists();
+      } catch (err) {
+        showToast(`Nhập Playlist lỗi: ${err.message}`, 'error');
+      } finally {
+        setButtonLoading(btn, false);
+      }
+    });
+
+    $('pl-sidebar-list')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-pl-select]');
+      if (!btn) return;
+      state.activePlaylistId = btn.dataset.plSelect;
+      renderPlaylists();
+    });
+
+    $('pl-play-all-btn')?.addEventListener('click', () => {
+      const pl = state.playlists.find((p) => p.id === state.activePlaylistId);
+      if (!pl || !pl.tracks || pl.tracks.length === 0) return;
+      state.shuffle = false;
+      setPlayQueue(pl.tracks, 0);
+    });
+    $('pl-shuffle-btn')?.addEventListener('click', () => {
+      const pl = state.playlists.find((p) => p.id === state.activePlaylistId);
+      if (!pl || !pl.tracks || pl.tracks.length === 0) return;
+      state.shuffle = true;
+      setPlayQueue(pl.tracks, Math.floor(Math.random() * pl.tracks.length));
+    });
+    $('pl-rename-btn')?.addEventListener('click', async () => {
+      const pl = state.playlists.find((p) => p.id === state.activePlaylistId);
+      if (!pl) return;
+      const name = window.prompt('Tên Playlist mới:', pl.name);
+      if (!name || !name.trim()) return;
+      try {
+        await apiJson('/api/admin/playlists/update', { method: 'POST', body: { id: pl.id, name: name.trim() } });
+        loadPlaylists();
+      } catch (err) {
+        showToast(`Đổi tên lỗi: ${err.message}`, 'error');
+      }
+    });
+    $('pl-delete-btn')?.addEventListener('click', async () => {
+      const pl = state.playlists.find((p) => p.id === state.activePlaylistId);
+      if (!pl) return;
+      const ok = await confirmDialog({
+        title: 'Xóa Playlist',
+        message: `Bạn có chắc muốn xóa playlist "${pl.name}"?`,
+        okText: 'Xóa',
+        okClass: 'btn--danger',
+      });
+      if (!ok) return;
+      try {
+        await apiJson(`/api/admin/playlists?id=${encodeURIComponent(pl.id)}`, { method: 'DELETE' });
+        state.activePlaylistId = '';
+        loadPlaylists();
+      } catch (err) {
+        showToast(`Xóa lỗi: ${err.message}`, 'error');
+      }
+    });
+
+    $('pl-tracks-list')?.addEventListener('click', async (e) => {
+      const pl = state.playlists.find((p) => p.id === state.activePlaylistId);
+      if (!pl) return;
+      const playEl = e.target.closest('[data-tr-play]');
+      if (playEl) {
+        setPlayQueue(pl.tracks || [], Number(playEl.dataset.trPlay) || 0);
+        return;
+      }
+      const delBtn = e.target.closest('[data-tr-del]');
+      if (delBtn) {
+        try {
+          await apiJson(`/api/admin/playlists/tracks?id=${encodeURIComponent(pl.id)}&uid=${encodeURIComponent(delBtn.dataset.trDel)}`, { method: 'DELETE' });
+          loadPlaylists();
+        } catch (err) {
+          showToast(`Xóa mục lỗi: ${err.message}`, 'error');
+        }
+        return;
+      }
+      const upBtn = e.target.closest('[data-tr-up]');
+      const downBtn = e.target.closest('[data-tr-down]');
+      if (upBtn || downBtn) {
+        const idx = Number((upBtn || downBtn).dataset[upBtn ? 'trUp' : 'trDown']);
+        const swap = upBtn ? idx - 1 : idx + 1;
+        const tracks = [...(pl.tracks || [])];
+        if (swap < 0 || swap >= tracks.length) return;
+        [tracks[idx], tracks[swap]] = [tracks[swap], tracks[idx]];
+        try {
+          await apiJson('/api/admin/playlists/update', {
+            method: 'POST',
+            body: { id: pl.id, tracks, replace_tracks: true },
+          });
+          loadPlaylists();
+        } catch (err) {
+          showToast(`Sắp xếp lỗi: ${err.message}`, 'error');
+        }
+      }
+    });
+  }
+
+  /* -------------------------------------------------------------------------- */
   /* Bootstrap                                                                  */
   /* -------------------------------------------------------------------------- */
 
@@ -2896,6 +4108,8 @@
     bindDevices();
     bindYouTube();
     bindLibrary();
+    bindMediaHub();
+    bindPlaylists();
     bindCookies();
     bindUpdates();
     bindSettings();

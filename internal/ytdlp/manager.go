@@ -79,6 +79,40 @@ type CookieTestResult struct {
 	Error       string `json:"error"`
 }
 
+// FormatOption describes one downloadable format tier returned by inspect_formats.
+type FormatOption struct {
+	Quality   string `json:"quality"`
+	Label     string `json:"label"`
+	Target    string `json:"target"`
+	Supported bool   `json:"supported"`
+	Height    int    `json:"height"`
+	VCodec    string `json:"vcodec"`
+	EstBytes  int64  `json:"est_bytes"`
+}
+
+// InspectResult holds format inspection or playlist discovery output for a URL.
+type InspectResult struct {
+	IsPlaylist    bool           `json:"is_playlist"`
+	HasPlaylist   bool           `json:"has_playlist"`
+	PlaylistURL   string         `json:"playlist_url,omitempty"`
+	PlaylistTitle string         `json:"playlist_title,omitempty"`
+	ID            string         `json:"id,omitempty"`
+	URL           string         `json:"url,omitempty"`
+	Title         string         `json:"title,omitempty"`
+	Channel       string         `json:"channel,omitempty"`
+	Duration      int            `json:"duration,omitempty"`
+	Thumb         string         `json:"thumb,omitempty"`
+	Formats       []FormatOption `json:"formats"`
+	Items         []SearchItem   `json:"items,omitempty"`
+}
+
+// PlaylistExtractResult holds flat playlist entries from YouTube.
+type PlaylistExtractResult struct {
+	Title string       `json:"title"`
+	Count int          `json:"count"`
+	Items []SearchItem `json:"items"`
+}
+
 type rpcResponse struct {
 	ReqID string          `json:"req_id"`
 	OK    bool            `json:"ok"`
@@ -280,6 +314,11 @@ func (m *Manager) CookiesPath() string {
 	return m.cookiesPath
 }
 
+// XDGConfigHome returns the persistent XDG config root where updated yt-dlp plugins live.
+func (m *Manager) XDGConfigHome() string {
+	return filepath.Join(m.ytdlpDir, "xdg")
+}
+
 // Ping checks worker liveness and refreshes version metadata.
 func (m *Manager) Ping(ctx context.Context) (PingResult, error) {
 	ctx, cancel := withDefaultTimeout(ctx, pingTimeout)
@@ -444,6 +483,44 @@ func (m *Manager) TestCookies(ctx context.Context) (CookieTestResult, error) {
 	return res, nil
 }
 
+// InspectFormats inspects downloadable quality tiers (or playlist entries) for a YouTube URL/ID.
+func (m *Manager) InspectFormats(ctx context.Context, rawURL string) (InspectResult, error) {
+	ctx, cancel := withDefaultTimeout(ctx, 45*time.Second)
+	defer cancel()
+	var res InspectResult
+	if err := m.call(ctx, map[string]any{
+		"action": "inspect_formats",
+		"url":    rawURL,
+	}, &res); err != nil {
+		return InspectResult{}, err
+	}
+	if res.Formats == nil {
+		res.Formats = []FormatOption{}
+	}
+	return res, nil
+}
+
+// ExtractPlaylist returns flat entries of a YouTube playlist URL.
+func (m *Manager) ExtractPlaylist(ctx context.Context, rawURL string, limit int) (PlaylistExtractResult, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	ctx, cancel := withDefaultTimeout(ctx, 45*time.Second)
+	defer cancel()
+	var res PlaylistExtractResult
+	if err := m.call(ctx, map[string]any{
+		"action": "extract_playlist",
+		"url":    rawURL,
+		"limit":  limit,
+	}, &res); err != nil {
+		return PlaylistExtractResult{}, err
+	}
+	if res.Items == nil {
+		res.Items = []SearchItem{}
+	}
+	return res, nil
+}
+
 func (m *Manager) detectPython() string {
 	candidates := []string{
 		filepath.Join(m.ytdlpDir, ".venv", "bin", "python3"),
@@ -475,7 +552,7 @@ func (m *Manager) startProcess() error {
 	}
 	m.pythonBin = m.detectPython()
 	cmd := exec.Command(m.pythonBin, "-u", m.scriptPath, "--cookies", m.cookiesPath)
-	cmd.Env = append(os.Environ(), "COOKIES_FILE="+m.cookiesPath, "PYTHONUNBUFFERED=1")
+	cmd.Env = append(os.Environ(), "COOKIES_FILE="+m.cookiesPath, "XDG_CONFIG_HOME="+m.XDGConfigHome(), "PYTHONUNBUFFERED=1")
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

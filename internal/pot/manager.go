@@ -29,6 +29,8 @@ const (
 
 // Manager supervises the local bgutil Deno PO Token HTTP server bound strictly to 127.0.0.1:4416.
 type Manager struct {
+	dataDir string
+	seedDir string
 	dir     string
 	denoBin string
 	host    string
@@ -37,19 +39,22 @@ type Manager struct {
 	log     *loghub.Hub
 	httpCli *http.Client
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	closed  bool
-	ready   bool
-	version string
-	stopCh  chan struct{}
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	loopCancel context.CancelFunc
+	loopDone   chan struct{}
+	closed     bool
+	ready      bool
+	version    string
 }
 
-// NewManager creates a PO Token server Manager.
-func NewManager(dir string, log *loghub.Hub) *Manager {
-	if strings.TrimSpace(dir) == "" {
-		dir = DefaultDir
+// NewManager creates a PO Token server Manager that prefers persistent dataDir
+// unless seedDir contains a strictly newer version.
+func NewManager(dataDir, seedDir string, log *loghub.Hub) *Manager {
+	if strings.TrimSpace(seedDir) == "" {
+		seedDir = DefaultDir
 	}
+	activeDir := chooseActiveDir(dataDir, seedDir)
 	denoBin, _ := exec.LookPath("deno")
 	if denoBin == "" {
 		if fi, err := os.Stat("/usr/local/bin/deno"); err == nil && !fi.IsDir() {
@@ -57,37 +62,227 @@ func NewManager(dir string, log *loghub.Hub) *Manager {
 		}
 	}
 	return &Manager{
-		dir:     dir,
+		dataDir: dataDir,
+		seedDir: seedDir,
+		dir:     activeDir,
 		denoBin: denoBin,
 		host:    DefaultHost,
 		port:    DefaultPort,
 		pingURL: fmt.Sprintf("http://%s:%d/ping", DefaultHost, DefaultPort),
 		log:     log,
 		httpCli: &http.Client{Timeout: 2 * time.Second},
-		stopCh:  make(chan struct{}),
+		version: ReadPackageVersion(activeDir),
 	}
 }
 
-// Available reports whether deno and the bundled bgutil server entrypoint exist.
-func (m *Manager) Available() bool {
-	if m.denoBin == "" {
+func chooseActiveDir(dataDir, seedDir string) string {
+	hasData := hasMainTS(dataDir)
+	hasSeed := hasMainTS(seedDir)
+	if hasData && hasSeed {
+		dv := ReadPackageVersion(dataDir)
+		sv := ReadPackageVersion(seedDir)
+		if sv != "" && (dv == "" || compareSimpleVer(sv, dv) > 0) {
+			return seedDir
+		}
+		return dataDir
+	}
+	if hasData {
+		return dataDir
+	}
+	return seedDir
+}
+
+func hasMainTS(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
 		return false
 	}
-	mainTS := filepath.Join(m.dir, "src", "main.ts")
-	fi, err := os.Stat(mainTS)
+	fi, err := os.Stat(filepath.Join(dir, "src", "main.ts"))
 	return err == nil && !fi.IsDir()
+}
+
+// ReadPackageVersion reads the "version" field from <dir>/package.json.
+func ReadPackageVersion(dir string) string {
+	if strings.TrimSpace(dir) == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		return ""
+	}
+	var pkg struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &pkg); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(pkg.Version)
+}
+
+func compareSimpleVer(a, b string) int {
+	pa := parseVerParts(a)
+	pb := parseVerParts(b)
+	maxLen := len(pa)
+	if len(pb) > maxLen {
+		maxLen = len(pb)
+	}
+	for i := 0; i < maxLen; i++ {
+		var va, vb int
+		if i < len(pa) {
+			va = pa[i]
+		}
+		if i < len(pb) {
+			vb = pb[i]
+		}
+		if va < vb {
+			return -1
+		}
+		if va > vb {
+			return 1
+		}
+	}
+	return 0
+}
+
+func parseVerParts(v string) []int {
+	v = strings.TrimSpace(v)
+	v = strings.TrimPrefix(v, "v")
+	v = strings.TrimPrefix(v, "V")
+	if i := strings.IndexAny(v, "-+"); i >= 0 {
+		v = v[:i]
+	}
+	if v == "" {
+		return nil
+	}
+	segs := strings.Split(v, ".")
+	out := make([]int, 0, len(segs))
+	for _, s := range segs {
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			n = 0
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// DenoBin returns the detected deno executable path.
+func (m *Manager) DenoBin() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.denoBin
+}
+
+// Dir returns the currently active bgutil server directory.
+func (m *Manager) Dir() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.dir
+}
+
+// DataDir returns the persistent data directory path for updated bgutil server files.
+func (m *Manager) DataDir() string {
+	return m.dataDir
+}
+
+// SeedDir returns the bundled Docker image bgutil directory path.
+func (m *Manager) SeedDir() string {
+	return m.seedDir
+}
+
+// Available reports whether deno and the active bgutil server entrypoint exist.
+func (m *Manager) Available() bool {
+	m.mu.Lock()
+	deno := m.denoBin
+	dir := m.dir
+	m.mu.Unlock()
+	if deno == "" {
+		return false
+	}
+	return hasMainTS(dir)
 }
 
 // Start launches the supervised PO Token server in the background if installed.
 func (m *Manager) Start() error {
 	if !m.Available() {
 		if m.log != nil {
-			m.log.Info("bgutil PO Token server not installed (skipping; update Docker image to v1.1.0+ to enable)")
+			m.log.Info("bgutil PO Token server not installed (skipping; update Docker image to v1.1.1+ to enable)")
 		}
 		return nil
 	}
-	go m.runLoop()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.loopDone != nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	m.loopCancel = cancel
+	m.loopDone = done
+	go m.runLoop(ctx, done)
 	return nil
+}
+
+// StopForSwap stops the running PO Token server and waits for exit so port 4416 is freed.
+func (m *Manager) StopForSwap() {
+	m.mu.Lock()
+	cancel := m.loopCancel
+	done := m.loopDone
+	cmd := m.cmd
+	m.loopCancel = nil
+	m.loopDone = nil
+	m.cmd = nil
+	m.ready = false
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+// RestartWithDir switches the active directory, starts the server, and waits up to 15s for /ping.
+func (m *Manager) RestartWithDir(newDir string) (string, error) {
+	m.StopForSwap()
+	if !hasMainTS(newDir) {
+		return "", fmt.Errorf("missing src/main.ts in %s", newDir)
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return "", fmt.Errorf("pot manager is closed")
+	}
+	m.dir = newDir
+	m.version = ReadPackageVersion(newDir)
+	m.ready = false
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	m.loopCancel = cancel
+	m.loopDone = done
+	m.mu.Unlock()
+
+	go m.runLoop(ctx, done)
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case <-done:
+			return "", fmt.Errorf("bgutil-pot exited before passing health check")
+		default:
+		}
+		if ver, ok := m.probePing(); ok {
+			return ver, nil
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return "", fmt.Errorf("bgutil-pot health check timed out on %s", m.pingURL)
 }
 
 // Close permanently stops the PO Token server subprocess.
@@ -98,15 +293,8 @@ func (m *Manager) Close() {
 		return
 	}
 	m.closed = true
-	m.ready = false
-	close(m.stopCh)
-	cmd := m.cmd
-	m.cmd = nil
 	m.mu.Unlock()
-
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
+	m.StopForSwap()
 }
 
 // Ready reports whether the local PO Token server is responding to /ping.
@@ -163,30 +351,37 @@ func (m *Manager) probePing() (string, bool) {
 	return ver, true
 }
 
-func (m *Manager) runLoop() {
+func (m *Manager) runLoop(ctx context.Context, done chan struct{}) {
+	defer close(done)
 	backoff := 2 * time.Second
-	mainTS := filepath.Join(m.dir, "src", "main.ts")
-	nodeModules := filepath.Join(m.dir, "node_modules")
-	denoCacheDir := filepath.Join(m.dir, ".cache", "deno")
 
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		m.mu.Lock()
+		dir := m.dir
+		denoBin := m.denoBin
 		if m.closed {
 			m.mu.Unlock()
 			return
 		}
 		m.mu.Unlock()
 
+		mainTS := filepath.Join(dir, "src", "main.ts")
+		nodeModules := filepath.Join(dir, "node_modules")
+		denoCacheDir := filepath.Join(dir, ".cache", "deno")
+
 		args := []string{
 			"run", "--allow-env", "--allow-net",
 			"--allow-ffi=" + nodeModules,
-			"--allow-read=" + m.dir,
+			"--allow-read=" + dir,
 			mainTS,
 			"--host", m.host,
 			"--port", strconv.Itoa(m.port),
 		}
-		cmd := exec.Command(m.denoBin, args...)
-		cmd.Dir = m.dir
+		cmd := exec.CommandContext(ctx, denoBin, args...)
+		cmd.Dir = dir
 		cmd.Env = buildEnv(os.Environ(), map[string]string{
 			"DENO_DIR":             denoCacheDir,
 			"DENO_NO_PROMPT":       "1",
@@ -205,7 +400,7 @@ func (m *Manager) runLoop() {
 			if m.log != nil {
 				m.log.Warn("bgutil-pot pipe error: out=%v err=%v", outErr, errErr)
 			}
-			if !m.sleepOrStop(backoff) {
+			if !sleepOrCtx(ctx, backoff) {
 				return
 			}
 			backoff = nextBackoff(backoff)
@@ -219,7 +414,7 @@ func (m *Manager) runLoop() {
 			if m.log != nil {
 				m.log.Warn("bgutil-pot failed to start: %v", err)
 			}
-			if !m.sleepOrStop(backoff) {
+			if !sleepOrCtx(ctx, backoff) {
 				return
 			}
 			backoff = nextBackoff(backoff)
@@ -227,7 +422,7 @@ func (m *Manager) runLoop() {
 		}
 
 		m.mu.Lock()
-		if m.closed {
+		if m.closed || ctx.Err() != nil {
 			m.mu.Unlock()
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
@@ -241,20 +436,20 @@ func (m *Manager) runLoop() {
 		go m.scanLogs(stderr, true)
 
 		probeStop := make(chan struct{})
-		go m.waitUntilReady(probeStop)
+		go m.waitUntilReady(ctx, probeStop)
 
 		waitErr := cmd.Wait()
 		close(probeStop)
 
 		m.mu.Lock()
-		wasClosed := m.closed
 		if m.cmd == cmd {
 			m.cmd = nil
 		}
 		m.ready = false
+		wasClosed := m.closed
 		m.mu.Unlock()
 
-		if wasClosed {
+		if wasClosed || ctx.Err() != nil {
 			return
 		}
 		if time.Since(startedAt) > 30*time.Second {
@@ -263,20 +458,20 @@ func (m *Manager) runLoop() {
 		if m.log != nil {
 			m.log.Warn("bgutil-pot exited (%v), restarting in %s", waitErr, backoff)
 		}
-		if !m.sleepOrStop(backoff) {
+		if !sleepOrCtx(ctx, backoff) {
 			return
 		}
 		backoff = nextBackoff(backoff)
 	}
 }
 
-func (m *Manager) waitUntilReady(done <-chan struct{}) {
+func (m *Manager) waitUntilReady(ctx context.Context, done <-chan struct{}) {
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
 		case <-done:
 			return
-		case <-m.stopCh:
+		case <-ctx.Done():
 			return
 		default:
 		}
@@ -290,7 +485,7 @@ func (m *Manager) waitUntilReady(done <-chan struct{}) {
 		select {
 		case <-done:
 			return
-		case <-m.stopCh:
+		case <-ctx.Done():
 			return
 		case <-time.After(300 * time.Millisecond):
 		}
@@ -338,11 +533,11 @@ func (m *Manager) scanLogs(r io.Reader, isErr bool) {
 	}
 }
 
-func (m *Manager) sleepOrStop(d time.Duration) bool {
+func sleepOrCtx(ctx context.Context, d time.Duration) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
-	case <-m.stopCh:
+	case <-ctx.Done():
 		return false
 	case <-t.C:
 		return true

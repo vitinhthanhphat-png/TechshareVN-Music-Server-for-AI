@@ -22,6 +22,7 @@ import (
 
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/config"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/loghub"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/pot"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/security"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/ytdlp"
 )
@@ -29,6 +30,9 @@ import (
 const (
 	// RestartExitCode instructs the supervisor to swap staged binary and restart.
 	RestartExitCode = 42
+
+	// DefaultPotRepo is the upstream repository for bgutil PO Token provider.
+	DefaultPotRepo = "Brainicism/bgutil-ytdlp-pot-provider"
 
 	maxChecksumsBytes = 1 << 20   // 1 MB
 	maxBinaryBytes    = 200 << 20 // 200 MB
@@ -45,11 +49,25 @@ type Status struct {
 	YtDlpVersion         string `json:"ytdlp_version"`
 	YtDlpLatest          string `json:"ytdlp_latest"`
 	YtDlpUpdateAvailable bool   `json:"ytdlp_update_available"`
+	PotAvailable         bool   `json:"pot_available"`
+	PotReady             bool   `json:"pot_ready"`
+	PotVersion           string `json:"pot_version"`
+	PotLatest            string `json:"pot_latest"`
+	PotUpdateAvailable   bool   `json:"pot_update_available"`
+	PotReleaseURL        string `json:"pot_release_url"`
 	AutoUpdateYtDlp      bool   `json:"auto_update_ytdlp"`
 	AutoUpdateHour       int    `json:"auto_update_hour"`
 	LastCheck            string `json:"last_check"`
 	Updating             bool   `json:"updating"`
 	GitHubRepo           string `json:"github_repo"`
+}
+
+// PotUpdateResult matches POST /api/admin/updates/pot response.
+type PotUpdateResult struct {
+	OK         bool   `json:"ok"`
+	OldVersion string `json:"old_version"`
+	NewVersion string `json:"new_version"`
+	Error      string `json:"error"`
 }
 
 // YtDlpUpdateResult matches POST /api/admin/updates/ytdlp response.
@@ -97,6 +115,7 @@ type pypiResponse struct {
 type Updater struct {
 	store     *config.Store
 	ytdlpMgr  *ytdlp.Manager
+	potMgr    *pot.Manager
 	log       *loghub.Hub
 	httpCli   *http.Client
 	onRestart func()
@@ -107,11 +126,12 @@ type Updater struct {
 }
 
 // New creates an Updater instance.
-func New(store *config.Store, ytdlpMgr *ytdlp.Manager, log *loghub.Hub, onRestart func()) *Updater {
+func New(store *config.Store, ytdlpMgr *ytdlp.Manager, potMgr *pot.Manager, log *loghub.Hub, onRestart func()) *Updater {
 	cfg := store.Get()
 	u := &Updater{
 		store:     store,
 		ytdlpMgr:  ytdlpMgr,
+		potMgr:    potMgr,
 		log:       log,
 		httpCli:   security.NewSafeHTTPClient(10 * time.Minute),
 		onRestart: onRestart,
@@ -140,6 +160,11 @@ func (u *Updater) Status() Status {
 	st := u.state
 	st.AppVersion = config.AppVersion
 	st.YtDlpVersion = u.ytdlpMgr.Version()
+	if u.potMgr != nil {
+		st.PotAvailable = u.potMgr.Available()
+		st.PotReady = u.potMgr.Ready()
+		st.PotVersion = u.potMgr.Version()
+	}
 	st.AutoUpdateYtDlp = cfg.AutoUpdateYtDlp
 	st.AutoUpdateHour = cfg.AutoUpdateHour
 	st.GitHubRepo = cfg.GitHubRepo
@@ -148,6 +173,9 @@ func (u *Updater) Status() Status {
 	if st.YtDlpLatest != "" && st.YtDlpVersion != "" {
 		st.YtDlpUpdateAvailable = CompareSemVer(st.YtDlpLatest, st.YtDlpVersion) > 0
 	}
+	if st.PotLatest != "" && st.PotVersion != "" {
+		st.PotUpdateAvailable = CompareSemVer(st.PotLatest, st.PotVersion) > 0
+	}
 	if st.AppLatest != "" {
 		st.AppUpdateAvailable = CompareSemVer(st.AppLatest, st.AppVersion) > 0
 	}
@@ -155,7 +183,7 @@ func (u *Updater) Status() Status {
 	return st
 }
 
-// CheckAll checks both PyPI (yt-dlp) and GitHub Releases (Go binary).
+// CheckAll checks PyPI (yt-dlp), GitHub Releases (bgutil-pot), and GitHub Releases (Go binary).
 func (u *Updater) CheckAll(ctx context.Context) Status {
 	cfg := u.store.Get()
 	ytLatest, ytErr := u.CheckYtDlp(ctx)
@@ -168,6 +196,11 @@ func (u *Updater) CheckAll(ctx context.Context) Status {
 		u.log.Warn("app update check failed: %v", appErr)
 	}
 
+	potRel, potErr := u.CheckApp(ctx, DefaultPotRepo)
+	if potErr != nil && u.log != nil {
+		u.log.Warn("bgutil-pot update check failed: %v", potErr)
+	}
+
 	u.mu.Lock()
 	if ytErr == nil && ytLatest != "" {
 		u.state.YtDlpLatest = ytLatest
@@ -176,6 +209,10 @@ func (u *Updater) CheckAll(ctx context.Context) Status {
 		u.state.AppLatest = rel.TagName
 		u.state.AppReleaseNotes = rel.Body
 		u.state.AppReleaseURL = rel.HTMLURL
+	}
+	if potErr == nil && potRel != nil {
+		u.state.PotLatest = potRel.TagName
+		u.state.PotReleaseURL = potRel.HTMLURL
 	}
 	u.state.LastCheck = time.Now().UTC().Format(time.RFC3339)
 	u.mu.Unlock()

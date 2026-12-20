@@ -1,0 +1,754 @@
+package downloader
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/library"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/loghub"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/security"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/ytdlp"
+)
+
+const (
+	maxConcurrentDownloads = 2
+	maxRetainedJobs        = 100
+)
+
+var validQualities = map[string]bool{
+	"mp3_192": true,
+	"mp3_320": true,
+	"720p":    true,
+	"1080p":   true,
+	"1440p":   true,
+	"2160p":   true,
+}
+
+// Job represents one background YouTube audio/video download task.
+type Job struct {
+	ID          string  `json:"id"`
+	VideoID     string  `json:"video_id"`
+	URL         string  `json:"url"`
+	Title       string  `json:"title"`
+	Quality     string  `json:"quality"`
+	Target      string  `json:"target"` // "music" | "video"
+	AutoBrowser bool    `json:"auto_browser"`
+	DeleteAfter bool    `json:"delete_after"`
+	Status      string  `json:"status"` // "queued" | "downloading" | "merging" | "done" | "error" | "canceled"
+	Progress    float64 `json:"progress"`
+	Speed       string  `json:"speed"`
+	ETA         string  `json:"eta"`
+	FileRel     string  `json:"file_rel"`
+	FileName    string  `json:"file_name"`
+	FileSize    int64   `json:"file_size"`
+	Error       string  `json:"error"`
+	CreatedAt   string  `json:"created_at"`
+	UpdatedAt   string  `json:"updated_at"`
+}
+
+// EnqueueRequest describes a download request submitted from the Web Admin UI.
+type EnqueueRequest struct {
+	URL         string `json:"url"`
+	VideoID     string `json:"video_id"`
+	Title       string `json:"title"`
+	Quality     string `json:"quality"`
+	AutoBrowser bool   `json:"auto_browser"`
+	DeleteAfter bool   `json:"delete_after"`
+}
+
+// Manager runs up to 2 concurrent yt-dlp downloads into musicLib or videoLib.
+type Manager struct {
+	ytdlpMgr  *ytdlp.Manager
+	musicLib  *library.Library
+	videoLib  *library.Library
+	ffmpegBin string
+	log       *loghub.Hub
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	sem    chan struct{}
+
+	mu      sync.RWMutex
+	jobs    map[string]*Job
+	order   []string
+	cancels map[string]context.CancelFunc
+}
+
+// NewManager creates a background download Manager.
+func NewManager(ytdlpMgr *ytdlp.Manager, musicLib, videoLib *library.Library, ffmpegBin string, log *loghub.Hub) *Manager {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Manager{
+		ytdlpMgr:  ytdlpMgr,
+		musicLib:  musicLib,
+		videoLib:  videoLib,
+		ffmpegBin: ffmpegBin,
+		log:       log,
+		ctx:       ctx,
+		cancel:    cancel,
+		sem:       make(chan struct{}, maxConcurrentDownloads),
+		jobs:      make(map[string]*Job),
+		cancels:   make(map[string]context.CancelFunc),
+	}
+}
+
+// Close cancels all queued and active downloads.
+func (m *Manager) Close() {
+	m.cancel()
+	m.mu.Lock()
+	for _, fn := range m.cancels {
+		fn()
+	}
+	m.mu.Unlock()
+}
+
+// Enqueue validates and schedules a single download job.
+func (m *Manager) Enqueue(req EnqueueRequest) (*Job, error) {
+	q := strings.ToLower(strings.TrimSpace(req.Quality))
+	if !validQualities[q] {
+		return nil, fmt.Errorf("invalid quality %q", req.Quality)
+	}
+	vid := strings.TrimSpace(req.VideoID)
+	rawURL, normErr := NormalizeVideoURL(req.URL, vid)
+	if normErr != nil {
+		return nil, normErr
+	}
+	if err := security.ValidateExternalURL(rawURL); err != nil {
+		return nil, fmt.Errorf("blocked URL: %w", err)
+	}
+	target := "video"
+	if strings.HasPrefix(q, "mp3_") {
+		target = "music"
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		if vid != "" {
+			title = vid
+		} else {
+			title = rawURL
+		}
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	job := &Job{
+		ID:          newJobID(),
+		VideoID:     vid,
+		URL:         rawURL,
+		Title:       title,
+		Quality:     q,
+		Target:      target,
+		AutoBrowser: req.AutoBrowser || req.DeleteAfter,
+		DeleteAfter: req.DeleteAfter,
+		Status:      "queued",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+
+	jobCtx, jobCancel := context.WithCancel(m.ctx)
+	m.mu.Lock()
+	m.jobs[job.ID] = job
+	m.order = append(m.order, job.ID)
+	m.cancels[job.ID] = jobCancel
+	m.pruneLocked()
+	cp := *job
+	m.mu.Unlock()
+
+	if m.log != nil {
+		m.log.Info("download queued: %s (%s -> %s)", title, q, target)
+	}
+	go m.runJob(jobCtx, job.ID)
+	return &cp, nil
+}
+
+// EnqueueBatch schedules multiple download jobs sequentially into the queue.
+func (m *Manager) EnqueueBatch(reqs []EnqueueRequest) ([]*Job, error) {
+	if len(reqs) == 0 {
+		return nil, errors.New("no items to download")
+	}
+	if len(reqs) > 200 {
+		return nil, errors.New("maximum 200 items per batch")
+	}
+	out := make([]*Job, 0, len(reqs))
+	for _, r := range reqs {
+		j, err := m.Enqueue(r)
+		if err != nil {
+			continue
+		}
+		out = append(out, j)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no valid items could be queued")
+	}
+	return out, nil
+}
+
+// List returns snapshots of all retained jobs, newest first.
+func (m *Manager) List() []*Job {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]*Job, 0, len(m.order))
+	for i := len(m.order) - 1; i >= 0; i-- {
+		if j, ok := m.jobs[m.order[i]]; ok {
+			cp := *j
+			out = append(out, &cp)
+		}
+	}
+	return out
+}
+
+// Get returns a snapshot of one job by ID.
+func (m *Manager) Get(id string) (*Job, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	j, ok := m.jobs[id]
+	if !ok {
+		return nil, false
+	}
+	cp := *j
+	return &cp, true
+}
+
+// ActiveCount returns the number of queued, downloading, or merging jobs.
+func (m *Manager) ActiveCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := 0
+	for _, j := range m.jobs {
+		if j.Status == "queued" || j.Status == "downloading" || j.Status == "merging" {
+			n++
+		}
+	}
+	return n
+}
+
+// Cancel cancels a queued or running job by ID.
+func (m *Manager) Cancel(id string) bool {
+	m.mu.Lock()
+	j, ok := m.jobs[id]
+	if !ok {
+		m.mu.Unlock()
+		return false
+	}
+	if j.Status == "done" || j.Status == "error" || j.Status == "canceled" {
+		m.mu.Unlock()
+		return false
+	}
+	j.Status = "canceled"
+	j.Speed = ""
+	j.ETA = ""
+	j.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	cancelFn := m.cancels[id]
+	m.mu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
+	return true
+}
+
+// ClearCompleted removes finished (done/error/canceled) jobs, or a single finished job if id is set.
+func (m *Manager) ClearCompleted(id string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	removed := 0
+	keep := make([]string, 0, len(m.order))
+	for _, jid := range m.order {
+		j, ok := m.jobs[jid]
+		if !ok {
+			continue
+		}
+		isDone := j.Status == "done" || j.Status == "error" || j.Status == "canceled"
+		if id != "" {
+			if jid == id && isDone {
+				delete(m.jobs, jid)
+				delete(m.cancels, jid)
+				removed++
+				continue
+			}
+			keep = append(keep, jid)
+			continue
+		}
+		if isDone {
+			delete(m.jobs, jid)
+			delete(m.cancels, jid)
+			removed++
+			continue
+		}
+		keep = append(keep, jid)
+	}
+	m.order = keep
+	return removed
+}
+
+// ResolveJobFile validates and returns the absolute file path, download filename, and target scope.
+func (m *Manager) ResolveJobFile(id string) (absPath, fileName, scope string, err error) {
+	j, ok := m.Get(id)
+	if !ok {
+		return "", "", "", errors.New("job not found")
+	}
+	if j.Status != "done" || j.FileRel == "" {
+		return "", "", "", errors.New("download is not finished")
+	}
+	lib := m.videoLib
+	scope = "video"
+	if j.Target == "music" {
+		lib = m.musicLib
+		scope = "music"
+	}
+	abs, ok := lib.ResolveSafePath(j.FileRel)
+	if !ok {
+		return "", "", "", errors.New("downloaded file no longer exists")
+	}
+	name := j.FileName
+	if name == "" {
+		name = filepath.Base(abs)
+	}
+	return abs, name, scope, nil
+}
+
+// InvalidateTargetLibrary invalidates the music or video library cache after deleting a file.
+func (m *Manager) InvalidateTargetLibrary(scope string) {
+	if scope == "music" {
+		m.musicLib.Invalidate()
+	} else {
+		m.videoLib.Invalidate()
+	}
+}
+
+func (m *Manager) pruneLocked() {
+	if len(m.order) <= maxRetainedJobs {
+		return
+	}
+	excess := len(m.order) - maxRetainedJobs
+	keep := make([]string, 0, len(m.order))
+	for _, jid := range m.order {
+		j, ok := m.jobs[jid]
+		if !ok {
+			continue
+		}
+		isDone := j.Status == "done" || j.Status == "error" || j.Status == "canceled"
+		if excess > 0 && isDone {
+			delete(m.jobs, jid)
+			delete(m.cancels, jid)
+			excess--
+			continue
+		}
+		keep = append(keep, jid)
+	}
+	m.order = keep
+}
+
+func (m *Manager) runJob(ctx context.Context, id string) {
+	// Wait for concurrency slot while respecting cancellation.
+	select {
+	case m.sem <- struct{}{}:
+		defer func() { <-m.sem }()
+	case <-ctx.Done():
+		m.finishJob(id, "canceled", "", "", 0, "")
+		return
+	}
+
+	m.mu.Lock()
+	j, ok := m.jobs[id]
+	if !ok || j.Status == "canceled" {
+		m.mu.Unlock()
+		return
+	}
+	j.Status = "downloading"
+	j.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	jobSnap := *j
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		delete(m.cancels, id)
+		m.mu.Unlock()
+	}()
+
+	pyBin := m.ytdlpMgr.PythonBin()
+	if pyBin == "" {
+		m.finishJob(id, "error", "", "", 0, "python binary not found")
+		return
+	}
+	targetLib := m.videoLib
+	if jobSnap.Target == "music" {
+		targetLib = m.musicLib
+	}
+	targetDir := targetLib.Dir()
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		m.finishJob(id, "error", "", "", 0, fmt.Sprintf("cannot create target dir: %v", err))
+		return
+	}
+
+	cookieTmp, cleanupCookie := snapshotCookieTemp(m.ytdlpMgr.CookiesPath())
+	defer cleanupCookie()
+
+	args := buildDownloadArgs(jobSnap.URL, jobSnap.Quality, targetDir, cookieTmp, m.ffmpegBin)
+	cmd := exec.CommandContext(ctx, pyBin, args...)
+	cmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+m.ytdlpMgr.XDGConfigHome(), "PYTHONUNBUFFERED=1")
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		m.finishJob(id, "error", "", "", 0, err.Error())
+		return
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdout.Close()
+		m.finishJob(id, "error", "", "", 0, err.Error())
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdout.Close()
+		_ = stderr.Close()
+		m.finishJob(id, "error", "", "", 0, err.Error())
+		return
+	}
+
+	var (
+		finalPathMu sync.Mutex
+		finalPath   string
+		errTailMu   sync.Mutex
+		errLines    []string
+	)
+	recordErr := func(line string) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			return
+		}
+		errTailMu.Lock()
+		errLines = append(errLines, line)
+		if len(errLines) > 12 {
+			errLines = errLines[len(errLines)-12:]
+		}
+		errTailMu.Unlock()
+	}
+	handleLine := func(line string, isErr bool) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			return
+		}
+		if pct, speed, eta, ok := parseProgressLine(line); ok {
+			m.mu.Lock()
+			if cur, exists := m.jobs[id]; exists && cur.Status != "canceled" {
+				if cur.Status == "queued" {
+					cur.Status = "downloading"
+				}
+				if pct > cur.Progress || cur.Status == "downloading" {
+					cur.Progress = pct
+				}
+				if speed != "" {
+					cur.Speed = speed
+				}
+				if eta != "" {
+					cur.ETA = eta
+				}
+				cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			}
+			m.mu.Unlock()
+			return
+		}
+		if strings.HasPrefix(line, "TSVN_FILE|") {
+			p := strings.TrimSpace(strings.TrimPrefix(line, "TSVN_FILE|"))
+			if p != "" {
+				finalPathMu.Lock()
+				finalPath = p
+				finalPathMu.Unlock()
+			}
+			return
+		}
+		if strings.Contains(line, "[Merger]") || strings.Contains(line, "[ExtractAudio]") || strings.Contains(line, "[Fixup") {
+			m.mu.Lock()
+			if cur, exists := m.jobs[id]; exists && cur.Status != "canceled" {
+				cur.Status = "merging"
+				if cur.Progress < 99 {
+					cur.Progress = 99
+				}
+				cur.Speed = ""
+				cur.ETA = ""
+				cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			}
+			m.mu.Unlock()
+			return
+		}
+		if isErr || strings.HasPrefix(line, "ERROR:") {
+			recordErr(line)
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	scan := func(r io.Reader, isErr bool) {
+		defer wg.Done()
+		sc := bufio.NewScanner(r)
+		sc.Buffer(make([]byte, 0, 16*1024), 512*1024)
+		for sc.Scan() {
+			handleLine(sc.Text(), isErr)
+		}
+	}
+	go scan(stdout, false)
+	go scan(stderr, true)
+
+	wg.Wait()
+	waitErr := cmd.Wait()
+
+	if ctx.Err() != nil {
+		cleanupPartFiles(targetDir, jobSnap.VideoID)
+		m.finishJob(id, "canceled", "", "", 0, "")
+		return
+	}
+	if waitErr != nil {
+		cleanupPartFiles(targetDir, jobSnap.VideoID)
+		errTailMu.Lock()
+		msg := strings.Join(errLines, " | ")
+		errTailMu.Unlock()
+		if msg == "" {
+			msg = waitErr.Error()
+		}
+		if len(msg) > 350 {
+			msg = "..." + msg[len(msg)-347:]
+		}
+		if m.log != nil {
+			m.log.Error("download failed (%s, %s): %s", jobSnap.Title, jobSnap.Quality, msg)
+		}
+		m.finishJob(id, "error", "", "", 0, msg)
+		return
+	}
+
+	finalPathMu.Lock()
+	fp := finalPath
+	finalPathMu.Unlock()
+
+	var rel string
+	var fileName string
+	var fileSize int64
+	if fp != "" {
+		if r, rErr := filepath.Rel(targetDir, fp); rErr == nil && !strings.HasPrefix(r, "..") {
+			if fi, sErr := os.Stat(fp); sErr == nil && !fi.IsDir() {
+				rel = filepath.ToSlash(r)
+				fileName = filepath.Base(fp)
+				fileSize = fi.Size()
+			}
+		}
+	}
+	if rel == "" && jobSnap.VideoID != "" {
+		// Fallback lookup by [VideoID] suffix inside targetDir.
+		if entries, rErr := os.ReadDir(targetDir); rErr == nil {
+			needle := "[" + jobSnap.VideoID + "]."
+			for _, e := range entries {
+				if e.IsDir() || strings.HasSuffix(e.Name(), ".part") || strings.HasSuffix(e.Name(), ".ytdl") {
+					continue
+				}
+				if strings.Contains(e.Name(), needle) {
+					if fi, sErr := e.Info(); sErr == nil {
+						rel = e.Name()
+						fileName = e.Name()
+						fileSize = fi.Size()
+						break
+					}
+				}
+			}
+		}
+	}
+	if rel == "" {
+		m.finishJob(id, "error", "", "", 0, "download completed but output file was not found")
+		return
+	}
+
+	targetLib.Invalidate()
+	if m.log != nil {
+		m.log.Info("download complete: %s (%s, %.1f MB)", fileName, jobSnap.Quality, float64(fileSize)/(1024*1024))
+	}
+	m.finishJob(id, "done", rel, fileName, fileSize, "")
+}
+
+func (m *Manager) finishJob(id, status, fileRel, fileName string, fileSize int64, errMsg string) {
+	m.mu.Lock()
+	if j, ok := m.jobs[id]; ok {
+		j.Status = status
+		j.Speed = ""
+		j.ETA = ""
+		if status == "done" {
+			j.Progress = 100
+			j.FileRel = fileRel
+			j.FileName = fileName
+			j.FileSize = fileSize
+			j.Error = ""
+		} else if errMsg != "" {
+			j.Error = errMsg
+		}
+		j.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	m.mu.Unlock()
+}
+
+func buildDownloadArgs(rawURL, quality, targetDir, cookieTmp, ffmpegBin string) []string {
+	outTmpl := filepath.Join(targetDir, "%(title).120B [%(id)s].%(ext)s")
+	args := []string{
+		"-m", "yt_dlp",
+		"--no-playlist",
+		"--newline",
+		"--color", "no_color",
+		"--windows-filenames",
+		"--progress-template", "download:TSVN_PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+		"--print", "after_move:TSVN_FILE|%(filepath)s",
+	}
+	if ffmpegBin != "" {
+		args = append(args, "--ffmpeg-location", ffmpegBin)
+	}
+	if denoPath, err := exec.LookPath("deno"); err == nil && denoPath != "" {
+		args = append(args, "--js-runtimes", "deno:"+denoPath, "--remote-components", "ejs:github")
+	}
+	if cookieTmp != "" {
+		args = append(args, "--cookies", cookieTmp)
+	}
+
+	switch quality {
+	case "mp3_192", "mp3_320":
+		bitrate := "192K"
+		if quality == "mp3_320" {
+			bitrate = "320K"
+		}
+		args = append(args,
+			"--extractor-args", "youtube:player_client=web_safari,mweb,web,tv_simply,default",
+			"-f", "bestaudio[protocol^=m3u8]/best[protocol^=m3u8][acodec!=none]/bestaudio/best",
+			"-x", "--audio-format", "mp3", "--audio-quality", bitrate,
+			"--embed-metadata",
+		)
+	case "720p", "1080p":
+		h := strings.TrimSuffix(quality, "p")
+		fmtSpec := fmt.Sprintf(
+			"best[protocol^=m3u8][height<=%s][acodec!=none][vcodec!=none]/bestvideo[height<=%s][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=%s]+bestaudio/best[height<=%s]",
+			h, h, h, h,
+		)
+		args = append(args,
+			"--extractor-args", "youtube:player_client=web_safari,mweb,web,tv_simply,default",
+			"-f", fmtSpec,
+			"--merge-output-format", "mp4",
+		)
+	default: // 1440p, 2160p (DASH only on YouTube)
+		h := strings.TrimSuffix(quality, "p")
+		fmtSpec := fmt.Sprintf(
+			"bestvideo[height<=%s]+bestaudio[ext=m4a]/bestvideo[height<=%s]+bestaudio/best[height<=%s]",
+			h, h, h,
+		)
+		args = append(args,
+			"--extractor-args", "youtube:player_client=mweb,web,tv_simply,web_safari,default",
+			"-f", fmtSpec,
+			"--merge-output-format", "mp4",
+		)
+	}
+
+	args = append(args, "-o", outTmpl, rawURL)
+	return args
+}
+
+// NormalizeVideoURL turns a valid YouTube ID or http/https URL into a normalized URL.
+func NormalizeVideoURL(rawURL, videoID string) (string, error) {
+	u := strings.TrimSpace(rawURL)
+	v := strings.TrimSpace(videoID)
+	if u == "" && v == "" {
+		return "", errors.New("missing url or video_id")
+	}
+	if u == "" {
+		if !security.ValidYouTubeID(v) {
+			return "", errors.New("invalid YouTube video id")
+		}
+		return "https://www.youtube.com/watch?v=" + v, nil
+	}
+	if security.ValidYouTubeID(u) {
+		return "https://www.youtube.com/watch?v=" + u, nil
+	}
+	lower := strings.ToLower(u)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return "", errors.New("url must start with http:// or https://")
+	}
+	return u, nil
+}
+
+func parseProgressLine(line string) (pct float64, speed, eta string, ok bool) {
+	if !strings.HasPrefix(line, "TSVN_PROG|") {
+		return 0, "", "", false
+	}
+	parts := strings.Split(line, "|")
+	if len(parts) < 4 {
+		return 0, "", "", false
+	}
+	rawPct := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(parts[1]), "%"))
+	if p, err := strconv.ParseFloat(rawPct, 64); err == nil {
+		if p < 0 {
+			p = 0
+		} else if p > 100 {
+			p = 100
+		}
+		pct = p
+	}
+	speed = strings.TrimSpace(parts[2])
+	if speed == "NA" || speed == "Unknown" {
+		speed = ""
+	}
+	eta = strings.TrimSpace(parts[3])
+	if eta == "NA" || eta == "Unknown" {
+		eta = ""
+	}
+	return pct, speed, eta, true
+}
+
+func cleanupPartFiles(dir, vid string) {
+	if vid == "" {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	needle := "[" + vid + "]"
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.Contains(name, needle) && (strings.HasSuffix(name, ".part") || strings.HasSuffix(name, ".ytdl") || strings.Contains(name, ".temp.")) {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
+func snapshotCookieTemp(cookiePath string) (string, func()) {
+	noop := func() {}
+	if cookiePath == "" {
+		return "", noop
+	}
+	data, err := os.ReadFile(cookiePath)
+	if err != nil || len(data) == 0 {
+		return "", noop
+	}
+	tmp, err := os.CreateTemp("", "tsvn_dl_cookies_*.txt")
+	if err != nil {
+		return "", noop
+	}
+	_ = tmp.Chmod(0o600)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return "", noop
+	}
+	_ = tmp.Close()
+	name := tmp.Name()
+	return name, func() { _ = os.Remove(name) }
+}
+
+func newJobID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
