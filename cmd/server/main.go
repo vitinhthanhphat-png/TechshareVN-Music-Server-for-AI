@@ -26,6 +26,7 @@ import (
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/library"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/loghub"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/media"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/pot"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/radio"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/security"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/updater"
@@ -122,6 +123,12 @@ func runServer(host string, port int) int {
 		log.Warn("ffmpeg not found in PATH; transcoding and muxed video will be unavailable")
 	}
 
+	potMgr := pot.NewManager(pot.DefaultDir, log)
+	defer potMgr.Close()
+	if err := potMgr.Start(); err != nil {
+		log.Warn("pot server start error: %v", err)
+	}
+
 	ytdlpMgr, err := ytdlp.NewManager(paths.DataDir, paths.RuntimeDir, paths.YtDlpDir, paths.CookieFile, log)
 	if err != nil {
 		log.Error("failed to initialize yt-dlp manager: %v", err)
@@ -155,7 +162,7 @@ func runServer(host string, port int) int {
 	})
 	upd.StartScheduler(ctx)
 
-	apiSrv := api.NewServer(store, authMgr, log, ytdlpMgr, streamer, lib, devMgr, radioSvc, upd, ffmpegBin, port)
+	apiSrv := api.NewServer(store, authMgr, log, ytdlpMgr, streamer, lib, devMgr, radioSvc, upd, potMgr, ffmpegBin, port)
 	addr := fmt.Sprintf("%s:%d", host, port)
 	httpSrv := &http.Server{
 		Addr:              addr,

@@ -22,6 +22,7 @@ import (
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/library"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/loghub"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/media"
+	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/pot"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/radio"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/security"
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/updater"
@@ -50,6 +51,7 @@ type Server struct {
 	devMgr    *devices.Manager
 	radioSvc  *radio.Service
 	updater   *updater.Updater
+	potMgr    *pot.Manager
 	ffmpegBin string
 	ffmpegOK  bool
 	port      int
@@ -68,6 +70,7 @@ func NewServer(
 	devMgr *devices.Manager,
 	radioSvc *radio.Service,
 	upd *updater.Updater,
+	potMgr *pot.Manager,
 	ffmpegBin string,
 	port int,
 ) *Server {
@@ -81,6 +84,7 @@ func NewServer(
 		devMgr:    devMgr,
 		radioSvc:  radioSvc,
 		updater:   upd,
+		potMgr:    potMgr,
 		ffmpegBin: ffmpegBin,
 		ffmpegOK:  media.CheckFFmpeg(ffmpegBin),
 		port:      port,
@@ -282,6 +286,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
 		"deno":           s.ytdlpMgr.HasDeno(),
+		"pot_ok":         s.potMgr != nil && s.potMgr.Ready(),
 		"version":        config.AppVersion,
 		"ytdlp_version":  s.ytdlpMgr.Version(),
 		"active_streams": s.streamer.Active(),
@@ -683,6 +688,8 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"ytdlp_version":           s.ytdlpMgr.Version(),
 		"ffmpeg_ok":               s.ffmpegOK,
 		"deno_ok":                 s.ytdlpMgr.HasDeno(),
+		"pot_ok":                  s.potMgr != nil && s.potMgr.Ready(),
+		"pot_version":             func() string { if s.potMgr != nil { return s.potMgr.Version() }; return "" }(),
 		"cookies_active":          cookies.Exists,
 		"uptime_sec":              int64(time.Since(s.startedAt).Seconds()),
 		"mem_alloc_mb":            float64(ms.Alloc) / (1024 * 1024),

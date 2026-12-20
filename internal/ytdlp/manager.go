@@ -43,6 +43,7 @@ type PingResult struct {
 	YtDlpVersion  string `json:"ytdlp_version"`
 	JSRuntime     string `json:"js_runtime"`
 	Deno          bool   `json:"deno"`
+	POTPlugin     bool   `json:"pot_plugin"`
 	CookiesExists bool   `json:"cookies_exists"`
 }
 
@@ -159,8 +160,8 @@ func (m *Manager) Start() error {
 		ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
 		defer cancel()
 		if ping, err := m.Ping(ctx); err == nil {
-			m.log.Info("yt-dlp worker ready (version=%s, js=%s, cookies=%v)",
-				ping.YtDlpVersion, ping.JSRuntime, ping.CookiesExists)
+			m.log.Info("yt-dlp worker ready (version=%s, js=%s, pot_plugin=%v, cookies=%v)",
+				ping.YtDlpVersion, ping.JSRuntime, ping.POTPlugin, ping.CookiesExists)
 		} else {
 			m.log.Warn("yt-dlp initial ping failed: %v", err)
 		}

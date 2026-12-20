@@ -146,11 +146,21 @@ func (s *Streamer) StreamAudio(w http.ResponseWriter, r *http.Request, vid, rawU
 	var resFormatID string
 	var resProtocol string
 	var lastStderr string
+	var lastErr error
 
 	for attempt := 0; attempt < 2; attempt++ {
 		res, err := s.ytdlp.ResolveAudioWithFallback(r.Context(), vid, rawURL, attempt > 0 && vid != "")
 		if err != nil {
-			return err
+			if r.Context().Err() != nil {
+				return r.Context().Err()
+			}
+			lastErr = err
+			if attempt == 0 && vid != "" {
+				s.log.Warn("resolve audio attempt 1 failed for %s: %v", vid, err)
+				s.ytdlp.Invalidate(cacheKey)
+				continue
+			}
+			break
 		}
 		if err := security.ValidateExternalURL(res.URL); err != nil {
 			return fmt.Errorf("blocked resolved stream URL: %w", err)
@@ -207,8 +217,14 @@ func (s *Streamer) StreamAudio(w http.ResponseWriter, r *http.Request, vid, rawU
 			if err := s.streamAudioViaYtDlpPipe(w, r, vid, title); err == nil {
 				return nil
 			} else {
+				if lastErr != nil {
+					return fmt.Errorf("upstream audio stream unavailable (resolve: %v; pipe fallback: %w)", lastErr, err)
+				}
 				return fmt.Errorf("upstream audio stream returned no data (pipe fallback: %w)", err)
 			}
+		}
+		if lastErr != nil {
+			return lastErr
 		}
 		if lastStderr != "" {
 			return fmt.Errorf("upstream audio stream returned no data (%s)", lastStderr)
@@ -281,7 +297,22 @@ func (s *Streamer) StreamVideo(w http.ResponseWriter, r *http.Request, vid, qual
 	cacheKey := vid + ":" + quality
 	res, err := s.ytdlp.ResolveVideo(r.Context(), vid, quality)
 	if err != nil {
-		return err
+		if r.Context().Err() != nil {
+			return err
+		}
+		s.log.Warn("resolve video attempt 1 failed for %s (%sp): %v", vid, quality, err)
+		s.ytdlp.Invalidate(cacheKey)
+		res, err = s.ytdlp.ResolveVideoWithFallback(r.Context(), vid, quality, true)
+		if err != nil {
+			if r.Context().Err() != nil {
+				return err
+			}
+			s.log.Info("falling back to yt-dlp pipe for video %s (%sp)", vid, quality)
+			if pipeErr := s.streamVideoViaYtDlpPipe(w, r, vid, quality, vid); pipeErr == nil {
+				return nil
+			}
+			return err
+		}
 	}
 
 	if res.Mode == "hls" || (res.URL != "" && isHLSStream(res.URL, res.Protocol)) {
@@ -985,7 +1016,7 @@ func buildYtDlpPipeArgs(formatSpec, vid, cookieTmp string) []string {
 		"--no-playlist",
 		"--no-progress",
 		"--color", "no_color",
-		"--extractor-args", "youtube:player_client=web_safari,web,tv,mweb",
+		"--extractor-args", "youtube:player_client=mweb,web_safari,web,tv_simply,default",
 	}
 	if denoPath, err := exec.LookPath("deno"); err == nil && denoPath != "" {
 		args = append(args, "--js-runtimes", "deno:"+denoPath, "--remote-components", "ejs:github")

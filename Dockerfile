@@ -15,7 +15,7 @@ COPY worker/ ./worker/
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG APP_VERSION=1.0.5
+ARG APP_VERSION=1.1.0
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath \
@@ -23,12 +23,17 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     -o /out/music-server ./cmd/server
 
 # ==============================================================================
-# Stage 2: Minimal runtime image (linux/amd64, linux/arm64)
+# Stage 2: Official bgutil PO Token Provider (Deno runtime + BotGuard generator)
+# ==============================================================================
+FROM brainicism/bgutil-ytdlp-pot-provider:2.0.2-deno AS pot-provider
+
+# ==============================================================================
+# Stage 3: Minimal runtime image (linux/amd64, linux/arm64)
 # ==============================================================================
 FROM debian:bookworm-slim
 
 ARG TARGETARCH
-ARG APP_VERSION=1.0.5
+ARG APP_VERSION=1.1.0
 
 LABEL org.opencontainers.image.title="TechshareVN - Music Server for AI" \
       org.opencontainers.image.description="Self-hosted music & YouTube streaming server for Phicomm R1 / Xiaozhi AI speakers" \
@@ -48,27 +53,33 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       python3-venv \
       python3-pip \
       curl \
-      unzip \
       tzdata \
       ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Install official latest Deno binary matching TARGETARCH (JS runtime for yt-dlp)
-RUN set -eux; \
-    ARCH="${TARGETARCH:-$(dpkg --print-architecture)}"; \
-    case "${ARCH}" in \
-      amd64) DENO_ARCH="x86_64-unknown-linux-gnu" ;; \
-      arm64) DENO_ARCH="aarch64-unknown-linux-gnu" ;; \
-      *) echo "Unsupported TARGETARCH: ${ARCH}" >&2; exit 1 ;; \
-    esac; \
-    curl -fsSL "https://github.com/denoland/deno/releases/latest/download/deno-${DENO_ARCH}.zip" -o /tmp/deno.zip; \
-    unzip -q -o /tmp/deno.zip -d /usr/local/bin deno; \
-    chmod 0755 /usr/local/bin/deno; \
-    rm -f /tmp/deno.zip
+# Copy Deno runtime and bgutil PO Token server (always bound to 127.0.0.1:4416 by Go supervisor)
+COPY --from=pot-provider /usr/bin/deno /usr/local/bin/deno
+COPY --from=pot-provider /app /opt/bgutil-pot
 
-# Seed yt-dlp virtual environment (copied to /data/ytdlp/.venv on first start)
+RUN chmod 0755 /usr/local/bin/deno \
+    && /usr/local/bin/deno --version \
+    && cd /opt/bgutil-pot \
+    && DENO_DIR=/opt/bgutil-pot/.cache/deno DENO_NO_PROMPT=1 DENO_NO_UPDATE_CHECK=1 \
+       /usr/local/bin/deno cache --frozen src/main.ts \
+    && DENO_DIR=/opt/bgutil-pot/.cache/deno DENO_NO_PROMPT=1 DENO_NO_UPDATE_CHECK=1 \
+       /usr/local/bin/deno run --allow-env --allow-net \
+       --allow-ffi=/opt/bgutil-pot/node_modules --allow-read=/opt/bgutil-pot \
+       /opt/bgutil-pot/src/main.ts --help >/dev/null
+
+# Seed yt-dlp virtual environment and install system-wide bgutil PO Token plugin
+# so both fresh installs and existing /data/ytdlp/.venv volumes load it automatically.
 RUN python3 -m venv /opt/ytdlp-seed/.venv \
-    && /opt/ytdlp-seed/.venv/bin/pip install --no-cache-dir --upgrade "yt-dlp[default]"
+    && /opt/ytdlp-seed/.venv/bin/pip install --no-cache-dir --upgrade "yt-dlp[default]" \
+    && mkdir -p /etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider \
+    && /opt/ytdlp-seed/.venv/bin/pip install --no-cache-dir --no-deps \
+       --target /etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider \
+       "bgutil-ytdlp-pot-provider==2.0.2" \
+    && /opt/ytdlp-seed/.venv/bin/python3 -c "import yt_dlp; from yt_dlp.plugins import load_all_plugins; load_all_plugins(); import yt_dlp_plugins.extractor.getpot_bgutil as g; print('bgutil plugin ok:', g.__version__)"
 
 COPY --from=builder /out/music-server /usr/local/bin/music-server
 

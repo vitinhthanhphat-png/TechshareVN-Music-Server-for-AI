@@ -710,7 +710,8 @@
       const depsEl = $('kpi-deps-status');
       depsEl.innerHTML =
         `<span class="badge ${d.ffmpeg_ok ? 'badge--success' : 'badge--danger'}">ffmpeg: ${d.ffmpeg_ok ? 'OK' : 'Thiếu'}</span>` +
-        `<span class="badge ${d.deno_ok ? 'badge--success' : 'badge--warning'}">deno: ${d.deno_ok ? 'OK' : 'Thiếu'}</span>`;
+        `<span class="badge ${d.deno_ok ? 'badge--success' : 'badge--warning'}">deno: ${d.deno_ok ? 'OK' : 'Thiếu'}</span>` +
+        `<span class="badge ${d.pot_ok ? 'badge--success' : 'badge--warning'}">POT: ${d.pot_ok ? 'OK' : 'Chưa bật'}</span>`;
       $('kpi-deps-meta').textContent = d.ffmpeg_ok
         ? 'Sẵn sàng chuyển mã MP3/MP4'
         : 'Cần cài đặt ffmpeg để phát audio/video';
@@ -721,7 +722,7 @@
         : '<span class="badge badge--warning">Chưa nạp</span>';
       $('kpi-cookies-meta').textContent = d.cookies_active
         ? 'Đang hỗ trợ xác thực YouTube'
-        : 'Nên nạp để tránh bị chặn bot';
+        : (d.pot_ok ? 'Không bắt buộc (PO Token đang hoạt động)' : 'Nên nạp để tránh bị chặn bot');
 
       const activeDevicesCount = Number(d.active_devices) || 0;
       const pendingDevicesCount = Number(d.pending_devices) || 0;
@@ -994,7 +995,7 @@
       const slot = $('player-embed-slot');
       if (isValidYouTubeId(item.id)) {
         const iframe = document.createElement('iframe');
-        iframe.src = `https://www.youtube-nocookie.com/embed/${encodeURIComponent(item.id)}?autoplay=1&rel=0`;
+        iframe.src = `https://www.youtube.com/embed/${encodeURIComponent(item.id)}?autoplay=1&rel=0`;
         iframe.setAttribute('allow', 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share');
         iframe.setAttribute('allowfullscreen', '');
         iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
