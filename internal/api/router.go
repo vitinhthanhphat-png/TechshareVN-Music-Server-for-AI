@@ -544,12 +544,15 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "admin UI missing", http.StatusNotFound)
 		return
 	}
+	ver := url.QueryEscape(config.AppVersion)
+	html := strings.ReplaceAll(string(data), `"/admin/assets/style.css"`, `"/admin/assets/style.css?v=`+ver+`"`)
+	html = strings.ReplaceAll(html, `"/admin/assets/app.js"`, `"/admin/assets/app.js?v=`+ver+`"`)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	_, _ = io.WriteString(w, html)
 }
 
 func (s *Server) handleAdminAsset(w http.ResponseWriter, r *http.Request) {
@@ -571,7 +574,11 @@ func (s *Server) handleAdminAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "public, max-age=300")
+	if r.URL.Query().Get("v") != "" {
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+	} else {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 }

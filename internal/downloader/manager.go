@@ -391,27 +391,119 @@ func (m *Manager) runJob(ctx context.Context, id string) {
 
 	cookieTmp, cleanupCookie := snapshotCookieTemp(m.ytdlpMgr.CookiesPath())
 	defer cleanupCookie()
+	hasCookies := cookieTmp != ""
 
-	args := buildDownloadArgs(jobSnap.URL, jobSnap.Quality, targetDir, cookieTmp, m.ffmpegBin)
+	strategies := buildDownloadStrategies(jobSnap.URL, jobSnap.Quality, targetDir, cookieTmp, m.ffmpegBin)
+	var (
+		fp      string
+		lastMsg string
+	)
+	for i, strat := range strategies {
+		if ctx.Err() != nil {
+			cleanupPartFiles(targetDir, jobSnap.VideoID)
+			m.finishJob(id, "canceled", "", "", 0, "")
+			return
+		}
+		if m.log != nil {
+			m.log.Info("download attempt %d/%d (%s): %s [%s]", i+1, len(strategies), strat.Name, jobSnap.Title, jobSnap.Quality)
+		}
+		attemptFP, errLines, attemptErr := m.runSingleAttempt(ctx, id, pyBin, strat.Args)
+		if ctx.Err() != nil {
+			cleanupPartFiles(targetDir, jobSnap.VideoID)
+			m.finishJob(id, "canceled", "", "", 0, "")
+			return
+		}
+		if attemptErr == nil {
+			fp = attemptFP
+			lastMsg = ""
+			break
+		}
+		cleanupPartFiles(targetDir, jobSnap.VideoID)
+		lastMsg = summarizeDownloadError(errLines, attemptErr.Error(), jobSnap.Quality, hasCookies)
+		if i < len(strategies)-1 {
+			m.mu.Lock()
+			if cur, exists := m.jobs[id]; exists && cur.Status != "canceled" {
+				cur.Status = "downloading"
+				cur.Progress = 0
+				cur.Speed = ""
+				cur.ETA = ""
+				cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			}
+			m.mu.Unlock()
+			if m.log != nil {
+				m.log.Warn("download attempt %d/%d (%s) failed for %s [%s]: %s", i+1, len(strategies), strat.Name, jobSnap.Title, jobSnap.Quality, lastMsg)
+			}
+		}
+	}
+
+	if lastMsg != "" {
+		if m.log != nil {
+			m.log.Error("download failed (%s, %s): %s", jobSnap.Title, jobSnap.Quality, lastMsg)
+		}
+		m.finishJob(id, "error", "", "", 0, lastMsg)
+		return
+	}
+
+	var rel string
+	var fileName string
+	var fileSize int64
+	if fp != "" {
+		if r, rErr := filepath.Rel(targetDir, fp); rErr == nil && !strings.HasPrefix(r, "..") {
+			if fi, sErr := os.Stat(fp); sErr == nil && !fi.IsDir() {
+				rel = filepath.ToSlash(r)
+				fileName = filepath.Base(fp)
+				fileSize = fi.Size()
+			}
+		}
+	}
+	if rel == "" && jobSnap.VideoID != "" {
+		// Fallback lookup by [VideoID] suffix inside targetDir.
+		if entries, rErr := os.ReadDir(targetDir); rErr == nil {
+			needle := "[" + jobSnap.VideoID + "]."
+			for _, e := range entries {
+				if e.IsDir() || strings.HasSuffix(e.Name(), ".part") || strings.HasSuffix(e.Name(), ".ytdl") {
+					continue
+				}
+				if strings.Contains(e.Name(), needle) {
+					if fi, sErr := e.Info(); sErr == nil {
+						rel = e.Name()
+						fileName = e.Name()
+						fileSize = fi.Size()
+						break
+					}
+				}
+			}
+		}
+	}
+	if rel == "" {
+		m.finishJob(id, "error", "", "", 0, "download completed but output file was not found")
+		return
+	}
+
+	targetLib.Invalidate()
+	if m.log != nil {
+		m.log.Info("download complete: %s (%s, %.1f MB)", fileName, jobSnap.Quality, float64(fileSize)/(1024*1024))
+	}
+	m.finishJob(id, "done", rel, fileName, fileSize, "")
+}
+
+func (m *Manager) runSingleAttempt(ctx context.Context, id, pyBin string, args []string) (string, []string, error) {
 	cmd := exec.CommandContext(ctx, pyBin, args...)
 	cmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+m.ytdlpMgr.XDGConfigHome(), "PYTHONUNBUFFERED=1")
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		m.finishJob(id, "error", "", "", 0, err.Error())
-		return
+		return "", nil, err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		_ = stdout.Close()
-		m.finishJob(id, "error", "", "", 0, err.Error())
-		return
+		return "", nil, err
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdout.Close()
 		_ = stderr.Close()
-		m.finishJob(id, "error", "", "", 0, err.Error())
-		return
+		return "", nil, err
 	}
 
 	var (
@@ -427,8 +519,8 @@ func (m *Manager) runJob(ctx context.Context, id string) {
 		}
 		errTailMu.Lock()
 		errLines = append(errLines, line)
-		if len(errLines) > 12 {
-			errLines = errLines[len(errLines)-12:]
+		if len(errLines) > 16 {
+			errLines = errLines[len(errLines)-16:]
 		}
 		errTailMu.Unlock()
 	}
@@ -501,74 +593,13 @@ func (m *Manager) runJob(ctx context.Context, id string) {
 	wg.Wait()
 	waitErr := cmd.Wait()
 
-	if ctx.Err() != nil {
-		cleanupPartFiles(targetDir, jobSnap.VideoID)
-		m.finishJob(id, "canceled", "", "", 0, "")
-		return
-	}
-	if waitErr != nil {
-		cleanupPartFiles(targetDir, jobSnap.VideoID)
-		errTailMu.Lock()
-		msg := strings.Join(errLines, " | ")
-		errTailMu.Unlock()
-		if msg == "" {
-			msg = waitErr.Error()
-		}
-		if len(msg) > 350 {
-			msg = "..." + msg[len(msg)-347:]
-		}
-		if m.log != nil {
-			m.log.Error("download failed (%s, %s): %s", jobSnap.Title, jobSnap.Quality, msg)
-		}
-		m.finishJob(id, "error", "", "", 0, msg)
-		return
-	}
-
 	finalPathMu.Lock()
 	fp := finalPath
 	finalPathMu.Unlock()
-
-	var rel string
-	var fileName string
-	var fileSize int64
-	if fp != "" {
-		if r, rErr := filepath.Rel(targetDir, fp); rErr == nil && !strings.HasPrefix(r, "..") {
-			if fi, sErr := os.Stat(fp); sErr == nil && !fi.IsDir() {
-				rel = filepath.ToSlash(r)
-				fileName = filepath.Base(fp)
-				fileSize = fi.Size()
-			}
-		}
-	}
-	if rel == "" && jobSnap.VideoID != "" {
-		// Fallback lookup by [VideoID] suffix inside targetDir.
-		if entries, rErr := os.ReadDir(targetDir); rErr == nil {
-			needle := "[" + jobSnap.VideoID + "]."
-			for _, e := range entries {
-				if e.IsDir() || strings.HasSuffix(e.Name(), ".part") || strings.HasSuffix(e.Name(), ".ytdl") {
-					continue
-				}
-				if strings.Contains(e.Name(), needle) {
-					if fi, sErr := e.Info(); sErr == nil {
-						rel = e.Name()
-						fileName = e.Name()
-						fileSize = fi.Size()
-						break
-					}
-				}
-			}
-		}
-	}
-	if rel == "" {
-		m.finishJob(id, "error", "", "", 0, "download completed but output file was not found")
-		return
-	}
-
-	targetLib.Invalidate()
-	if m.log != nil {
-		m.log.Info("download complete: %s (%s, %.1f MB)", fileName, jobSnap.Quality, float64(fileSize)/(1024*1024))
-	}
-	m.finishJob(id, "done", rel, fileName, fileSize, "")
+	errTailMu.Lock()
+	errsCopy := append([]string(nil), errLines...)
+	errTailMu.Unlock()
+	return fp, errsCopy, waitErr
 }
 
 func (m *Manager) finishJob(id, status, fileRel, fileName string, fileSize int64, errMsg string) {
@@ -591,65 +622,163 @@ func (m *Manager) finishJob(id, status, fileRel, fileName string, fileSize int64
 	m.mu.Unlock()
 }
 
-func buildDownloadArgs(rawURL, quality, targetDir, cookieTmp, ffmpegBin string) []string {
+type downloadStrategy struct {
+	Name string
+	Args []string
+}
+
+func qualityHeightBounds(quality string) (minH, maxH int) {
+	switch quality {
+	case "720p":
+		return 680, 900
+	case "1080p":
+		return 1000, 1250
+	case "1440p":
+		return 1350, 1700
+	case "2160p":
+		return 2000, 2600
+	default:
+		return 0, 1250
+	}
+}
+
+func buildDownloadStrategies(rawURL, quality, targetDir, cookieTmp, ffmpegBin string) []downloadStrategy {
 	outTmpl := filepath.Join(targetDir, "%(title).120B [%(id)s].%(ext)s")
-	args := []string{
-		"-m", "yt_dlp",
-		"--no-playlist",
-		"--newline",
-		"--color", "no_color",
-		"--windows-filenames",
-		"--progress-template", "download:TSVN_PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
-		"--print", "after_move:TSVN_FILE|%(filepath)s",
-	}
-	if ffmpegBin != "" {
-		args = append(args, "--ffmpeg-location", ffmpegBin)
-	}
-	if denoPath, err := exec.LookPath("deno"); err == nil && denoPath != "" {
-		args = append(args, "--js-runtimes", "deno:"+denoPath, "--remote-components", "ejs:github")
-	}
-	if cookieTmp != "" {
-		args = append(args, "--cookies", cookieTmp)
+	denoPath, _ := exec.LookPath("deno")
+
+	makeBase := func(includeCookies bool, clientArg string) []string {
+		args := []string{
+			"-m", "yt_dlp",
+			"--no-playlist",
+			"--newline",
+			"--color", "no_color",
+			"--windows-filenames",
+			"--concurrent-fragments", "4",
+			"--retries", "3",
+			"--fragment-retries", "5",
+			"--progress-template", "download:TSVN_PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+			"--print", "after_move:TSVN_FILE|%(filepath)s",
+		}
+		if ffmpegBin != "" {
+			args = append(args, "--ffmpeg-location", ffmpegBin)
+		}
+		if denoPath != "" {
+			args = append(args, "--js-runtimes", "deno:"+denoPath, "--remote-components", "ejs:github")
+		}
+		if includeCookies && cookieTmp != "" {
+			args = append(args, "--cookies", cookieTmp)
+		}
+		if clientArg != "" {
+			args = append(args, "--extractor-args", clientArg)
+		}
+		return args
 	}
 
-	switch quality {
-	case "mp3_192", "mp3_320":
-		bitrate := "192K"
-		if quality == "mp3_320" {
-			bitrate = "320K"
-		}
-		args = append(args,
-			"--extractor-args", "youtube:player_client=web_safari,mweb,web,tv_simply,default",
+	isAudio := quality == "mp3_192" || quality == "mp3_320"
+	bitrate := "192K"
+	if quality == "mp3_320" {
+		bitrate = "320K"
+	}
+	minH, maxH := qualityHeightBounds(quality)
+
+	// Strategy 1: web_safari HLS-first (bypasses SABR-only blocks for many streams).
+	s1 := makeBase(true, "youtube:player_client=web_safari")
+	if isAudio {
+		s1 = append(s1,
 			"-f", "bestaudio[protocol^=m3u8]/best[protocol^=m3u8][acodec!=none]/bestaudio/best",
 			"-x", "--audio-format", "mp3", "--audio-quality", bitrate,
 			"--embed-metadata",
 		)
-	case "720p", "1080p":
-		h := strings.TrimSuffix(quality, "p")
-		fmtSpec := fmt.Sprintf(
-			"best[protocol^=m3u8][height<=%s][acodec!=none][vcodec!=none]/bestvideo[height<=%s][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<=%s]+bestaudio/best[height<=%s]",
-			h, h, h, h,
-		)
-		args = append(args,
-			"--extractor-args", "youtube:player_client=web_safari,mweb,web,tv_simply,default",
-			"-f", fmtSpec,
+	} else if quality == "720p" {
+		s1 = append(s1,
+			"-f", fmt.Sprintf("bestvideo[protocol^=m3u8][height<=%d][vcodec^=avc1]+bestaudio[protocol^=m3u8]/bestvideo[protocol^=m3u8][height<=%d]+bestaudio[protocol^=m3u8]/best[protocol^=m3u8][height<=%d][acodec!=none][vcodec!=none]", maxH, maxH, maxH),
 			"--merge-output-format", "mp4",
 		)
-	default: // 1440p, 2160p (DASH only on YouTube)
-		h := strings.TrimSuffix(quality, "p")
-		fmtSpec := fmt.Sprintf(
-			"bestvideo[height<=%s]+bestaudio[ext=m4a]/bestvideo[height<=%s]+bestaudio/best[height<=%s]",
-			h, h, h,
-		)
-		args = append(args,
-			"--extractor-args", "youtube:player_client=mweb,web,tv_simply,web_safari,default",
-			"-f", fmtSpec,
+	} else {
+		s1 = append(s1,
+			"-f", fmt.Sprintf("bestvideo[protocol^=m3u8][height<=%d][height>=%d]+bestaudio[protocol^=m3u8]/best[protocol^=m3u8][height<=%d][height>=%d][acodec!=none][vcodec!=none]", maxH, minH, maxH, minH),
 			"--merge-output-format", "mp4",
 		)
 	}
+	s1 = append(s1, "-o", outTmpl, rawURL)
 
-	args = append(args, "-o", outTmpl, rawURL)
-	return args
+	// Strategy 2: android_vr WITHOUT cookies (yt-dlp skips android_vr when cookies are passed).
+	s2 := makeBase(false, "youtube:player_client=android_vr")
+	if isAudio {
+		s2 = append(s2,
+			"-f", "bestaudio/best",
+			"-x", "--audio-format", "mp3", "--audio-quality", bitrate,
+			"--embed-metadata",
+		)
+	} else if quality == "720p" {
+		s2 = append(s2,
+			"-f", fmt.Sprintf("bestvideo[height<=%d]+bestaudio[ext=m4a]/bestvideo[height<=%d]+bestaudio/best[height<=%d]", maxH, maxH, maxH),
+			"--merge-output-format", "mp4",
+		)
+	} else {
+		s2 = append(s2,
+			"-f", fmt.Sprintf("bestvideo[height<=%d][height>=%d]+bestaudio[ext=m4a]/bestvideo[height<=%d][height>=%d]+bestaudio/best[height<=%d][height>=%d]", maxH, minH, maxH, minH, maxH, minH),
+			"--merge-output-format", "mp4",
+		)
+	}
+	s2 = append(s2, "-o", outTmpl, rawURL)
+
+	// Strategy 3: relaxed multi-client fallback (allows best available <= requested ceiling).
+	s3 := makeBase(true, "youtube:player_client=web_safari,mweb,web,tv_simply,default")
+	if isAudio {
+		s3 = append(s3,
+			"-f", "bestaudio[protocol^=m3u8]/bestaudio/best",
+			"-x", "--audio-format", "mp3", "--audio-quality", bitrate,
+			"--embed-metadata",
+		)
+	} else {
+		s3 = append(s3,
+			"-f", fmt.Sprintf("bestvideo[protocol^=m3u8][height<=%d]+bestaudio[protocol^=m3u8]/best[protocol^=m3u8][height<=%d][acodec!=none][vcodec!=none]/bestvideo[height<=%d]+bestaudio[ext=m4a]/bestvideo[height<=%d]+bestaudio/best[height<=%d]", maxH, maxH, maxH, maxH, maxH),
+			"--merge-output-format", "mp4",
+		)
+	}
+	s3 = append(s3, "-o", outTmpl, rawURL)
+
+	return []downloadStrategy{
+		{Name: "web_safari-hls", Args: s1},
+		{Name: "android_vr", Args: s2},
+		{Name: "fallback-auto", Args: s3},
+	}
+}
+
+func summarizeDownloadError(errLines []string, fallback, quality string, hasCookies bool) string {
+	var fatal []string
+	var nonNoisy []string
+	for _, line := range errLines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "ERROR:") {
+			fatal = append(fatal, trimmed)
+			continue
+		}
+		if strings.Contains(trimmed, "SABR-only") || strings.Contains(trimmed, "issues/12482") {
+			continue
+		}
+		nonNoisy = append(nonNoisy, trimmed)
+	}
+	var msg string
+	switch {
+	case len(fatal) > 0:
+		msg = strings.Join(fatal, " | ")
+	case len(nonNoisy) > 0:
+		msg = strings.Join(nonNoisy, " | ")
+	default:
+		msg = strings.TrimSpace(fallback)
+	}
+	if len(msg) > 280 {
+		msg = "..." + msg[len(msg)-277:]
+	}
+	if strings.Contains(msg, "403") && (quality == "1440p" || quality == "2160p") && !hasCookies {
+		msg += " (Gợi ý: thử 1080p hoặc nạp cookies.txt)"
+	}
+	return msg
 }
 
 // NormalizeVideoURL turns a valid YouTube ID or http/https URL into a normalized URL.

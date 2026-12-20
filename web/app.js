@@ -1421,7 +1421,7 @@
           <div class="video-actions">
             <button type="button" class="btn btn--primary btn--sm" data-play-action="video">Xem</button>
             <button type="button" class="btn btn--secondary btn--sm" data-play-action="audio">Audio</button>
-            <button type="button" class="btn btn--ghost btn--sm" data-card-action="download" title="Tải MP3 / 1K / 2K / 4K">⬇ Tải</button>
+            <button type="button" class="btn btn--ghost btn--sm" data-card-action="download" title="Tải MP3 / 1K / 2K / 4K">Tải</button>
             <button type="button" class="btn btn--ghost btn--sm" data-card-action="playlist" title="Thêm vào Playlist / Hàng đợi">+ PL</button>
           </div>
         </div>
@@ -1871,7 +1871,7 @@
           <td class="col-actions">
             <div class="table-actions">
               <button type="button" class="btn btn--secondary btn--sm" data-lib-action="play">Nghe</button>
-              <a class="btn btn--ghost btn--sm" href="/api/admin/media/download?scope=music&f=${encodeURIComponent(item.id)}" title="Tải về máy local">⬇ Tải</a>
+              <a class="btn btn--ghost btn--sm" href="/api/admin/media/download?scope=music&f=${encodeURIComponent(item.id)}" title="Tải về máy local">Tải</a>
               <button type="button" class="btn btn--ghost btn--sm" data-lib-action="playlist" title="Thêm vào Playlist">+ PL</button>
               <button type="button" class="btn btn--ghost btn--sm" data-lib-action="rename">Đổi tên</button>
               <button type="button" class="btn btn--danger-soft btn--sm" data-lib-action="delete">Xóa</button>
@@ -2975,7 +2975,7 @@
         else if (isPlaying) statusBadge = `<span class="badge badge--accent">Đang phát (${Number(c.active_streams)})</span>`;
         else if (c.approved) statusBadge = '<span class="badge badge--success">Đã duyệt</span>';
         const displayTitle = c.name || c.device_name || c.ip;
-        const trackText = c.current_track || c.last_track || '—';
+        const trackText = c.current_track || c.last_track || '--';
         let approveBtn = '';
         if (!c.blocked && !c.approved && (c.pending || approvalMode)) {
           approveBtn = `<button type="button" class="btn btn--primary btn--sm" data-dev-action="approve-client" data-ip="${escapeHtml(c.ip)}" data-approved="1">Chấp nhận</button>`;
@@ -3330,7 +3330,7 @@
           <td class="col-actions">
             <div class="table-actions">
               <button type="button" class="btn btn--primary btn--sm" data-vid-action="play">Xem</button>
-              <a class="btn btn--ghost btn--sm" href="/api/admin/media/download?scope=video&f=${encodeURIComponent(item.id)}" title="Lưu về máy local">⬇ Tải</a>
+              <a class="btn btn--ghost btn--sm" href="/api/admin/media/download?scope=video&f=${encodeURIComponent(item.id)}" title="Lưu về máy local">Tải</a>
               <button type="button" class="btn btn--ghost btn--sm" data-vid-action="playlist">+ PL</button>
               <button type="button" class="btn btn--ghost btn--sm" data-vid-action="rename">Đổi tên</button>
               <button type="button" class="btn btn--danger-soft btn--sm" data-vid-action="delete">Xóa</button>
@@ -3395,12 +3395,12 @@
           <div class="dl-job-meta">
             <span class="mono">${pct.toFixed(0)}%</span>
             <span>${escapeHtml(metaParts.join(' · '))}</span>
-            ${j.error ? `<span class="text-danger">${escapeHtml(j.error)}</span>` : ''}
           </div>
+          ${j.error ? `<div class="dl-job-error">${escapeHtml(j.error)}</div>` : ''}
           <div class="btn-row mt-8">
             ${isActive ? `<button type="button" class="btn btn--danger-soft btn--sm" data-dl-cancel="${escapeHtml(j.id)}">Hủy</button>` : ''}
-            ${j.status === 'done' && !j.delete_after ? `<button type="button" class="btn btn--primary btn--sm" data-dl-play="${escapeHtml(j.id)}">▶ ${j.target === 'music' ? 'Nghe' : 'Xem'}</button>` : ''}
-            ${j.status === 'done' ? `<a class="btn btn--secondary btn--sm" href="${dlHref}">⬇ Lưu về máy</a>` : ''}
+            ${j.status === 'done' && !j.delete_after ? `<button type="button" class="btn btn--primary btn--sm" data-dl-play="${escapeHtml(j.id)}">${j.target === 'music' ? 'Nghe' : 'Xem'}</button>` : ''}
+            ${j.status === 'done' ? `<a class="btn btn--secondary btn--sm" href="${dlHref}">Lưu về máy</a>` : ''}
           </div>
         </div>
       `;

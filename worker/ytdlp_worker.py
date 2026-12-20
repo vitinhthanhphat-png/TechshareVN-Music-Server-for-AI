@@ -599,10 +599,12 @@ def _handle_inspect_formats(req):
 
     opts = _base_opts()
     opts["noplaylist"] = True
-    opts["extractor_args"] = {"youtube": {"player_client": ["web_safari", "mweb", "web", "tv_simply", "default"]}}
     tmp_cookie, has_cookie = _snapshot_cookiefile()
     if has_cookie:
         opts["cookiefile"] = tmp_cookie
+        opts["extractor_args"] = {"youtube": {"player_client": ["web_safari", "mweb", "web", "default"]}}
+    else:
+        opts["extractor_args"] = {"youtube": {"player_client": ["web_safari", "android_vr", "mweb", "web", "default"]}}
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(page_url, download=False)
@@ -623,6 +625,8 @@ def _handle_inspect_formats(req):
     for f in fmts:
         if not isinstance(f, dict):
             continue
+        if not (f.get("url") or f.get("manifest_url")):
+            continue
         if f.get("acodec") and f.get("acodec") != "none" and (not f.get("vcodec") or f.get("vcodec") == "none"):
             sz = _estimate_bytes(f, duration)
             if sz > best_audio_bytes:
@@ -633,15 +637,18 @@ def _handle_inspect_formats(req):
         for f in fmts:
             if not isinstance(f, dict):
                 continue
+            if not (f.get("url") or f.get("manifest_url")):
+                continue
             vc = f.get("vcodec")
             if not vc or vc == "none":
                 continue
             h = int(f.get("height") or 0)
             if h < min_h or h > max_h:
                 continue
+            is_hls = 1 if str(f.get("protocol") or "").startswith("m3u8") else 0
             sz = _estimate_bytes(f, duration)
             tbr = float(f.get("tbr") or 0)
-            score = (h, tbr, sz)
+            score = (h, is_hls, tbr, sz)
             if best is None or score > best[0]:
                 best = (score, f, h, sz)
         return best
