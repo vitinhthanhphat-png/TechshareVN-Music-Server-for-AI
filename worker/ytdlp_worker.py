@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -58,8 +59,18 @@ VID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 TEST_VIDEO_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 
 
+def _can_run(path):
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        r = subprocess.run([path, "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
 def _detect_js_runtime():
-    """Detect deno (preferred) or node for yt-dlp signature solving."""
+    """Detect runnable deno (preferred) or node for yt-dlp signature solving."""
     exe_dir = os.path.dirname(os.path.abspath(sys.executable))
     candidates = [
         shutil.which("deno"),
@@ -67,10 +78,10 @@ def _detect_js_runtime():
         os.path.join(exe_dir, "deno.exe"),
     ]
     for path in candidates:
-        if path and os.path.isfile(path):
+        if _can_run(path):
             return "deno", path
     node_path = shutil.which("node")
-    if node_path and os.path.isfile(node_path):
+    if _can_run(node_path):
         return "node", node_path
     return "", ""
 
@@ -294,12 +305,21 @@ def _handle_resolve_audio(req):
             raise ValueError("invalid YouTube video id")
         page = f"https://www.youtube.com/watch?v={vid}"
 
+    fallback_client = bool(req.get("fallback_client"))
     opts = _base_opts()
-    opts["format"] = (
-        "bestaudio[protocol^=http][protocol!=http_dash_segments][acodec=opus]/"
-        "bestaudio[protocol^=http][protocol!=http_dash_segments]/"
-        "bestaudio[acodec=opus]/bestaudio/best"
-    )
+    if fallback_client and vid:
+        opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "tv", "ios", "mweb"]}}
+        opts["format"] = (
+            "bestaudio[protocol^=http][protocol!=http_dash_segments][ext=m4a]/"
+            "bestaudio[protocol^=http][protocol!=http_dash_segments]/"
+            "18/bestaudio/best"
+        )
+    else:
+        opts["format"] = (
+            "bestaudio[protocol^=http][protocol!=http_dash_segments][acodec=opus]/"
+            "bestaudio[protocol^=http][protocol!=http_dash_segments]/"
+            "bestaudio[acodec=opus]/bestaudio/best"
+        )
     tmp_cookie, has_cookie = _snapshot_cookiefile()
     if has_cookie:
         opts["cookiefile"] = tmp_cookie
@@ -338,11 +358,16 @@ def _handle_resolve_video(req):
     if q not in ("360", "480", "720"):
         raise ValueError("quality must be 360, 480, or 720")
 
+    fallback_client = bool(req.get("fallback_client"))
     page = f"https://www.youtube.com/watch?v={vid}"
     progressive_fmt = (
-        f"best[protocol^=http][protocol!=http_dash_segments][ext=mp4][height<={q}][acodec!=none][vcodec!=none]/"
-        f"best[ext=mp4][height<={q}][acodec!=none][vcodec!=none]/"
-        f"18/best[height<={q}][acodec!=none][vcodec!=none]"
+        f"18/best[ext=mp4][height<={q}][acodec!=none][vcodec!=none]/best[height<={q}]"
+        if fallback_client
+        else (
+            f"best[protocol^=http][protocol!=http_dash_segments][ext=mp4][height<={q}][acodec!=none][vcodec!=none]/"
+            f"best[ext=mp4][height<={q}][acodec!=none][vcodec!=none]/"
+            f"18/best[height<={q}][acodec!=none][vcodec!=none]"
+        )
     )
     mux_fmt = (
         f"bestvideo[protocol^=http][protocol!=http_dash_segments][height<={q}][vcodec^=avc1]+bestaudio[protocol^=http][protocol!=http_dash_segments][ext=m4a]/"
@@ -354,9 +379,11 @@ def _handle_resolve_video(req):
     tmp_cookie, has_cookie = _snapshot_cookiefile()
     try:
         info = None
-        if q == "360":
+        if q == "360" or fallback_client:
             opts = _base_opts()
             opts["format"] = progressive_fmt
+            if fallback_client:
+                opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "tv", "ios", "mweb"]}}
             if has_cookie:
                 opts["cookiefile"] = tmp_cookie
             try:
@@ -370,6 +397,8 @@ def _handle_resolve_video(req):
         if info is None:
             opts = _base_opts()
             opts["format"] = mux_fmt
+            if fallback_client:
+                opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "tv", "ios", "mweb"]}}
             if has_cookie:
                 opts["cookiefile"] = tmp_cookie
             with yt_dlp.YoutubeDL(opts) as ydl:

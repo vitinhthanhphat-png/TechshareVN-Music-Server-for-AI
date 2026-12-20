@@ -350,26 +350,37 @@ func (m *Manager) Related(ctx context.Context, vid string, n int) ([]SearchItem,
 
 // ResolveAudio resolves a direct audio stream URL (cached 30 min).
 func (m *Manager) ResolveAudio(ctx context.Context, vid, rawURL string) (AudioResult, error) {
+	return m.ResolveAudioWithFallback(ctx, vid, rawURL, false)
+}
+
+// ResolveAudioWithFallback resolves an audio stream URL, optionally using fallback YouTube clients (bypassing cache).
+func (m *Manager) ResolveAudioWithFallback(ctx context.Context, vid, rawURL string, fallbackClient bool) (AudioResult, error) {
 	cacheKey := vid
 	if cacheKey == "" {
 		cacheKey = rawURL
 	}
-	now := time.Now()
-	m.audioCacheMu.RLock()
-	if entry, ok := m.audioCache[cacheKey]; ok && now.Before(entry.expires) {
+	if !fallbackClient {
+		now := time.Now()
+		m.audioCacheMu.RLock()
+		if entry, ok := m.audioCache[cacheKey]; ok && now.Before(entry.expires) {
+			m.audioCacheMu.RUnlock()
+			return entry.value, nil
+		}
 		m.audioCacheMu.RUnlock()
-		return entry.value, nil
 	}
-	m.audioCacheMu.RUnlock()
 
 	ctx, cancel := withDefaultTimeout(ctx, callTimeout)
 	defer cancel()
-	var res AudioResult
-	if err := m.call(ctx, map[string]any{
+	payload := map[string]any{
 		"action": "resolve_audio",
 		"id":     vid,
 		"url":    rawURL,
-	}, &res); err != nil {
+	}
+	if fallbackClient {
+		payload["fallback_client"] = true
+	}
+	var res AudioResult
+	if err := m.call(ctx, payload, &res); err != nil {
 		return AudioResult{}, err
 	}
 	m.audioCacheMu.Lock()
@@ -380,23 +391,34 @@ func (m *Manager) ResolveAudio(ctx context.Context, vid, rawURL string) (AudioRe
 
 // ResolveVideo resolves a YouTube video stream URL for quality in 360/480/720 (cached 30 min).
 func (m *Manager) ResolveVideo(ctx context.Context, vid, quality string) (VideoResult, error) {
+	return m.ResolveVideoWithFallback(ctx, vid, quality, false)
+}
+
+// ResolveVideoWithFallback resolves a YouTube video stream URL, optionally using fallback YouTube clients (bypassing cache).
+func (m *Manager) ResolveVideoWithFallback(ctx context.Context, vid, quality string, fallbackClient bool) (VideoResult, error) {
 	cacheKey := vid + ":" + quality
-	now := time.Now()
-	m.videoCacheMu.RLock()
-	if entry, ok := m.videoCache[cacheKey]; ok && now.Before(entry.expires) {
+	if !fallbackClient {
+		now := time.Now()
+		m.videoCacheMu.RLock()
+		if entry, ok := m.videoCache[cacheKey]; ok && now.Before(entry.expires) {
+			m.videoCacheMu.RUnlock()
+			return entry.value, nil
+		}
 		m.videoCacheMu.RUnlock()
-		return entry.value, nil
 	}
-	m.videoCacheMu.RUnlock()
 
 	ctx, cancel := withDefaultTimeout(ctx, callTimeout)
 	defer cancel()
-	var res VideoResult
-	if err := m.call(ctx, map[string]any{
+	payload := map[string]any{
 		"action": "resolve_video",
 		"id":     vid,
 		"q":      quality,
-	}, &res); err != nil {
+	}
+	if fallbackClient {
+		payload["fallback_client"] = true
+	}
+	var res VideoResult
+	if err := m.call(ctx, payload, &res); err != nil {
 		return VideoResult{}, err
 	}
 	m.videoCacheMu.Lock()
