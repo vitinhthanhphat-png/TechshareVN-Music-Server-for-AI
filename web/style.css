@@ -487,6 +487,11 @@ code {
 .status-pill--ok .status-dot {
   background: var(--success);
   box-shadow: 0 0 8px rgba(34, 197, 94, 0.65);
+  animation: livePulse 2.4s ease-in-out infinite;
+}
+@keyframes livePulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.55; transform: scale(0.85); }
 }
 .status-pill--warn .status-dot { background: var(--warning); }
 .status-pill--danger .status-dot { background: var(--danger); }
@@ -560,15 +565,19 @@ code {
 
 .tab-panel {
   display: none;
-  animation: fadeIn 180ms ease;
 }
 .tab-panel.active {
   display: flex;
   flex-direction: column;
   gap: var(--gap);
+  animation: panelReveal 240ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-@keyframes fadeIn {
-  from { opacity: 0; transform: translateY(4px); }
+@keyframes panelReveal {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes cardRise {
+  from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: translateY(0); }
 }
 
@@ -680,11 +689,14 @@ code {
   flex-direction: column;
   gap: 6px;
   min-width: 0;
-  transition: border-color var(--transition), background var(--transition);
+  animation: cardRise 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 200ms ease, background 200ms ease, box-shadow 200ms ease;
 }
 .kpi-card:hover {
+  transform: translateY(-2px);
   border-color: var(--border-strong);
   background: var(--surface-2);
+  box-shadow: var(--shadow-sm);
 }
 .kpi-label {
   font-size: 11.5px;
@@ -765,6 +777,13 @@ code {
   flex-direction: column;
   margin: 0;
   min-width: 0;
+  animation: cardRise 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 200ms ease, box-shadow 200ms ease;
+}
+.update-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
 }
 .update-card-footer {
   margin-top: auto;
@@ -934,6 +953,8 @@ code {
 }
 .btn--primary:hover:not(:disabled) {
   background: var(--accent-hover);
+  transform: translateY(-1px);
+  box-shadow: 0 6px 18px rgba(46, 168, 230, 0.32);
 }
 
 .btn--secondary {
@@ -1035,6 +1056,20 @@ code {
 .input:not(textarea), .select {
   height: var(--ctrl-h);
 }
+.select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 36px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%239aa7bc' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 11px center;
+  background-size: 15px;
+  cursor: pointer;
+}
+.select option {
+  background: var(--surface);
+  color: var(--text);
+}
 .input::placeholder, .textarea::placeholder {
   color: var(--text-muted);
 }
@@ -1052,6 +1087,11 @@ code {
   font-size: 12.5px;
   width: auto;
   min-width: 140px;
+}
+.select--sm {
+  padding-right: 30px;
+  background-position: right 9px center;
+  background-size: 13.5px;
 }
 .input--file {
   padding: 5px 10px;
@@ -1639,10 +1679,11 @@ code {
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  transition: transform var(--transition), border-color var(--transition), box-shadow var(--transition);
+  animation: cardRise 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 200ms ease, box-shadow 200ms ease;
 }
 .video-card:hover {
-  transform: translateY(-2px);
+  transform: translateY(-3px);
   border-color: var(--accent-border);
   box-shadow: var(--shadow-md);
 }
@@ -1661,6 +1702,10 @@ code {
   height: 100%;
   object-fit: cover;
   display: block;
+  transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.video-card:hover .video-thumb-wrap img {
+  transform: scale(1.04);
 }
 .thumb-fallback {
   color: var(--text-muted);
@@ -1825,9 +1870,15 @@ code {
 }
 .progress-fill {
   height: 100%;
-  background: var(--accent);
+  background: linear-gradient(90deg, var(--accent) 0%, #5cc4f5 50%, var(--accent) 100%);
+  background-size: 200% 100%;
   border-radius: var(--radius-pill);
-  transition: width 160ms linear;
+  transition: width 180ms linear;
+  animation: progressShimmer 1.6s linear infinite;
+}
+@keyframes progressShimmer {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
 }
 .upload-result {
   margin-top: 14px;
@@ -2125,9 +2176,10 @@ code {
   color: var(--text);
   cursor: pointer;
   text-align: left;
-  transition: border-color var(--transition), background var(--transition);
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease, background 160ms ease, box-shadow 160ms ease;
 }
 .dl-format-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
   border-color: var(--accent-border);
   background: var(--surface-hover);
 }
@@ -2321,15 +2373,18 @@ code {
   justify-content: center;
   padding: 18px;
   z-index: 60;
+  animation: modalBackdropIn 180ms ease-out;
 }
 .modal-card {
   width: 100%;
   max-width: 440px;
+  overflow: hidden;
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
   padding: 22px 24px;
   box-shadow: var(--shadow-lg);
+  animation: modalCardIn 240ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .modal-card--wide { max-width: 580px; }
 .modal-card--center {
@@ -2338,7 +2393,41 @@ code {
   flex-direction: column;
   align-items: center;
 }
+.modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.modal-header-text {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+}
 .modal-title { margin: 0; font-size: 16.5px; font-weight: 700; }
+.modal-subtitle {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  max-width: 100%;
+}
+#pl-add-modal-track {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.empty-state .spinner {
+  margin: 0 auto;
+}
+@keyframes modalBackdropIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes modalCardIn {
+  from { opacity: 0; transform: translateY(12px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
 .modal-message {
   margin: 8px 0 0;
   color: var(--text-secondary);
@@ -2478,12 +2567,24 @@ code {
   }
 }
 
-/* Accessibility: reduced motion */
+/* Accessibility: keep loading spinner alive while calming decorative motion */
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
+  .tab-panel.active,
+  .kpi-card,
+  .video-card,
+  .update-card,
+  .modal-card,
+  .modal-backdrop,
+  .progress-fill,
+  .status-pill--ok .status-dot {
+    animation: none !important;
+  }
+  .video-thumb-wrap img,
+  .btn,
+  .kpi-card,
+  .video-card,
+  .update-card,
+  .dl-format-btn {
+    transition: none !important;
   }
 }

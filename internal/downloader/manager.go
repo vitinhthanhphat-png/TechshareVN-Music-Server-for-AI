@@ -653,7 +653,7 @@ func buildDownloadStrategies(rawURL, quality, targetDir, cookieTmp, ffmpegBin st
 	outTmpl := filepath.Join(targetDir, "%(title).120B [%(id)s].%(ext)s")
 	denoPath, _ := exec.LookPath("deno")
 
-	makeBase := func(includeCookies bool, clientArg string) []string {
+	makeBase := func(includeCookies, noCache bool, clientArg string) []string {
 		args := []string{
 			"-m", "yt_dlp",
 			"--no-playlist",
@@ -666,6 +666,9 @@ func buildDownloadStrategies(rawURL, quality, targetDir, cookieTmp, ffmpegBin st
 			"--progress-template", "download:TSVN_PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
 			"--print", "before_dl:TSVN_FMT|%(format_id)s|%(vcodec)s|%(acodec)s|%(height)s|%(protocol)s",
 			"--print", "after_move:TSVN_FILE|%(filepath)s",
+		}
+		if noCache {
+			args = append(args, "--no-cache-dir")
 		}
 		if ffmpegBin != "" {
 			args = append(args, "--ffmpeg-location", ffmpegBin)
@@ -687,7 +690,7 @@ func buildDownloadStrategies(rawURL, quality, targetDir, cookieTmp, ffmpegBin st
 	if quality == "mp3_320" {
 		bitrate = "320K"
 	}
-	minH, maxH := qualityHeightBounds(quality)
+	_, maxH := qualityHeightBounds(quality)
 
 	appendVideoMergeArgs := func(args []string) []string {
 		return append(args,
@@ -697,28 +700,46 @@ func buildDownloadStrategies(rawURL, quality, targetDir, cookieTmp, ffmpegBin st
 		)
 	}
 
-	buildSafariHLS := func() downloadStrategy {
-		s := makeBase(true, "youtube:player_client=web_safari")
+	// Strategy 1: Pure native yt-dlp default (NO player_client override).
+	// Matches running `yt-dlp` CLI directly with Deno + bgutil-pot.
+	buildYtDlpDefault := func() downloadStrategy {
+		s := makeBase(true, false, "")
 		if isAudio {
 			s = append(s,
-				"-f", "bestaudio[protocol^=m3u8]/best[protocol^=m3u8][acodec!=none]/bestaudio/best",
+				"-f", "bestaudio/best",
 				"-x", "--audio-format", "mp3", "--audio-quality", bitrate,
 				"--embed-metadata",
 			)
-		} else if quality == "720p" {
+		} else if quality == "720p" || quality == "1080p" {
 			s = append(s,
-				"-f", fmt.Sprintf("bestvideo[protocol^=m3u8][height<=%d][vcodec^=avc1]+bestaudio[protocol^=m3u8]/bestvideo[protocol^=m3u8][height<=%d][dynamic_range=SDR]+bestaudio[protocol^=m3u8]/bestvideo[protocol^=m3u8][height<=%d]+bestaudio[protocol^=m3u8]/best[protocol^=m3u8][height<=%d][acodec!=none][vcodec!=none]", maxH, maxH, maxH, maxH),
-			)
-			s = appendVideoMergeArgs(s)
-		} else if quality == "1080p" {
-			s = append(s,
-				"-f", fmt.Sprintf("bestvideo[protocol^=m3u8][height<=%d][height>=%d][vcodec^=avc1]+bestaudio[protocol^=m3u8]/bestvideo[protocol^=m3u8][height<=%d][height>=%d][dynamic_range=SDR]+bestaudio[protocol^=m3u8]/bestvideo[protocol^=m3u8][height<=%d][height>=%d]+bestaudio[protocol^=m3u8]/best[protocol^=m3u8][height<=%d][height>=%d][acodec!=none][vcodec!=none]", maxH, minH, maxH, minH, maxH, minH, maxH, minH),
+				"-f", fmt.Sprintf("bestvideo[height<=%d]+bestaudio/best[height<=%d]", maxH, maxH),
+				"-S", fmt.Sprintf("res:%d,vcodec:h264,ext:mp4:m4a,-hdr", maxH),
 			)
 			s = appendVideoMergeArgs(s)
 		} else {
-			// 1440p / 2160p: prefer SDR HLS streams.
 			s = append(s,
-				"-f", fmt.Sprintf("bestvideo[protocol^=m3u8][height<=%d][height>=%d][dynamic_range=SDR]+bestaudio[protocol^=m3u8]/bestvideo[protocol^=m3u8][height<=%d][height>=%d]+bestaudio[protocol^=m3u8]/best[protocol^=m3u8][height<=%d][height>=%d][acodec!=none][vcodec!=none]", maxH, minH, maxH, minH, maxH, minH),
+				"-f", fmt.Sprintf("bestvideo[height<=%d]+bestaudio/best[height<=%d]", maxH, maxH),
+				"-S", fmt.Sprintf("res:%d,ext:mp4:m4a,-hdr", maxH),
+			)
+			s = appendVideoMergeArgs(s)
+		}
+		s = append(s, "-o", outTmpl, rawURL)
+		return downloadStrategy{Name: "ytdlp-default", Args: s}
+	}
+
+	// Strategy 2: Strict web_safari HLS (m3u8-only, bypasses 403 HTTPS DASH).
+	buildSafariHLS := func() downloadStrategy {
+		s := makeBase(true, true, "youtube:player_client=web_safari")
+		if isAudio {
+			s = append(s,
+				"-f", "bestaudio[protocol^=m3u8]/best[protocol^=m3u8][acodec!=none]",
+				"-x", "--audio-format", "mp3", "--audio-quality", bitrate,
+				"--embed-metadata",
+			)
+		} else {
+			s = append(s,
+				"-f", fmt.Sprintf("bestvideo[protocol^=m3u8][height<=%d]+bestaudio[protocol^=m3u8]/best[protocol^=m3u8][height<=%d][acodec!=none][vcodec!=none]", maxH, maxH),
+				"-S", fmt.Sprintf("res:%d,-hdr", maxH),
 			)
 			s = appendVideoMergeArgs(s)
 		}
@@ -726,38 +747,9 @@ func buildDownloadStrategies(rawURL, quality, targetDir, cookieTmp, ffmpegBin st
 		return downloadStrategy{Name: "web_safari-hls", Args: s}
 	}
 
-	buildAndroidVR := func() downloadStrategy {
-		// Intentionally omit --cookies because yt-dlp skips android_vr when cookies are passed.
-		s := makeBase(false, "youtube:player_client=android_vr")
-		if isAudio {
-			s = append(s,
-				"-f", "bestaudio/best",
-				"-x", "--audio-format", "mp3", "--audio-quality", bitrate,
-				"--embed-metadata",
-			)
-		} else if quality == "720p" {
-			s = append(s,
-				"-f", fmt.Sprintf("bestvideo[height<=%d][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=%d][dynamic_range=SDR]+bestaudio[ext=m4a]/bestvideo[height<=%d]+bestaudio[ext=m4a]/bestvideo[height<=%d]+bestaudio/best[height<=%d]", maxH, maxH, maxH, maxH, maxH),
-			)
-			s = appendVideoMergeArgs(s)
-		} else if quality == "1080p" {
-			s = append(s,
-				"-f", fmt.Sprintf("bestvideo[height<=%d][height>=%d][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=%d][height>=%d][dynamic_range=SDR]+bestaudio[ext=m4a]/bestvideo[height<=%d][height>=%d]+bestaudio[ext=m4a]/bestvideo[height<=%d][height>=%d]+bestaudio/best[height<=%d][height>=%d]", maxH, minH, maxH, minH, maxH, minH, maxH, minH, maxH, minH),
-			)
-			s = appendVideoMergeArgs(s)
-		} else {
-			// 1440p / 2160p: clean non-fragmented DASH with exact byte size & SDR VP9+AAC priority.
-			s = append(s,
-				"-f", fmt.Sprintf("bestvideo[height<=%d][height>=%d][dynamic_range=SDR][vcodec^=vp09]+bestaudio[acodec^=mp4a]/bestvideo[height<=%d][height>=%d][dynamic_range=SDR]+bestaudio[ext=m4a]/bestvideo[height<=%d][height>=%d]+bestaudio[ext=m4a]/bestvideo[height<=%d][height>=%d]+bestaudio", maxH, minH, maxH, minH, maxH, minH, maxH, minH),
-			)
-			s = appendVideoMergeArgs(s)
-		}
-		s = append(s, "-o", outTmpl, rawURL)
-		return downloadStrategy{Name: "android_vr", Args: s}
-	}
-
-	buildFallbackAuto := func() downloadStrategy {
-		s := makeBase(true, "youtube:player_client=web_safari,mweb,web,tv_simply,default")
+	// Strategy 3: Alternative client chain excluding mweb (with fresh cache).
+	buildClientAlt := func() downloadStrategy {
+		s := makeBase(true, true, "youtube:player_client=default,-mweb,web_embedded,tv_simply")
 		if isAudio {
 			s = append(s,
 				"-f", "bestaudio[protocol^=m3u8]/bestaudio/best",
@@ -766,27 +758,40 @@ func buildDownloadStrategies(rawURL, quality, targetDir, cookieTmp, ffmpegBin st
 			)
 		} else {
 			s = append(s,
-				"-f", fmt.Sprintf("bestvideo[height<=%d][dynamic_range=SDR][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[protocol^=m3u8][height<=%d][dynamic_range=SDR]+bestaudio[protocol^=m3u8]/bestvideo[protocol^=m3u8][height<=%d]+bestaudio[protocol^=m3u8]/best[protocol^=m3u8][height<=%d][acodec!=none][vcodec!=none]/bestvideo[height<=%d]+bestaudio[ext=m4a]/bestvideo[height<=%d]+bestaudio/best[height<=%d]", maxH, maxH, maxH, maxH, maxH, maxH, maxH),
+				"-f", fmt.Sprintf("bestvideo[protocol^=m3u8][height<=%d]+bestaudio[protocol^=m3u8]/best[protocol^=m3u8][height<=%d][acodec!=none][vcodec!=none]/bestvideo[height<=%d]+bestaudio/best[height<=%d]", maxH, maxH, maxH, maxH),
+				"-S", fmt.Sprintf("res:%d,-hdr", maxH),
 			)
 			s = appendVideoMergeArgs(s)
 		}
 		s = append(s, "-o", outTmpl, rawURL)
-		return downloadStrategy{Name: "fallback-auto", Args: s}
+		return downloadStrategy{Name: "client-alt", Args: s}
 	}
 
-	// For 2K/4K (1440p/2160p), try android_vr DASH first for clean timestamps & exact sizes;
-	// for MP3/720p/1080p, keep web_safari HLS first.
-	if quality == "1440p" || quality == "2160p" {
-		return []downloadStrategy{
-			buildAndroidVR(),
-			buildSafariHLS(),
-			buildFallbackAuto(),
+	// Strategy 4: android_vr WITHOUT cookies (yt-dlp skips android_vr when cookies are passed).
+	buildAndroidVR := func() downloadStrategy {
+		s := makeBase(false, true, "youtube:player_client=android_vr")
+		if isAudio {
+			s = append(s,
+				"-f", "bestaudio/best",
+				"-x", "--audio-format", "mp3", "--audio-quality", bitrate,
+				"--embed-metadata",
+			)
+		} else {
+			s = append(s,
+				"-f", fmt.Sprintf("bestvideo[height<=%d]+bestaudio[ext=m4a]/bestvideo[height<=%d]+bestaudio/best[height<=%d]", maxH, maxH, maxH),
+				"-S", fmt.Sprintf("res:%d,-hdr", maxH),
+			)
+			s = appendVideoMergeArgs(s)
 		}
+		s = append(s, "-o", outTmpl, rawURL)
+		return downloadStrategy{Name: "android_vr", Args: s}
 	}
+
 	return []downloadStrategy{
+		buildYtDlpDefault(),
 		buildSafariHLS(),
+		buildClientAlt(),
 		buildAndroidVR(),
-		buildFallbackAuto(),
 	}
 }
 

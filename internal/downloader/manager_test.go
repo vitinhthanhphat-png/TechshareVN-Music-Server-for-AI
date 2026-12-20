@@ -86,51 +86,47 @@ func TestBuildDownloadStrategies(t *testing.T) {
 		return false
 	}
 
-	// 2160p (4K): android_vr DASH first (no cookies), then web_safari HLS, then fallback-auto.
-	s4k := buildDownloadStrategies("https://www.youtube.com/watch?v=jNQXAC9IVRw", "2160p", "/tmp/out", "/tmp/cookies.txt", "/usr/bin/ffmpeg")
-	if len(s4k) != 3 {
-		t.Fatalf("expected 3 strategies, got %d", len(s4k))
-	}
-	if s4k[0].Name != "android_vr" || s4k[1].Name != "web_safari-hls" || s4k[2].Name != "fallback-auto" {
-		t.Fatalf("unexpected 2160p strategy order: %s, %s, %s", s4k[0].Name, s4k[1].Name, s4k[2].Name)
-	}
-	if !hasArg(s4k[0].Args, "youtube:player_client=android_vr") {
-		t.Fatalf("2160p strategy 1 must use android_vr")
-	}
-	if hasArg(s4k[0].Args, "--cookies") {
-		t.Fatalf("android_vr strategy must NOT pass --cookies")
-	}
-	if !hasArg(s4k[1].Args, "youtube:player_client=web_safari") || !hasArg(s4k[1].Args, "protocol^=m3u8") || !hasArg(s4k[1].Args, "--cookies") {
-		t.Fatalf("2160p strategy 2 must use web_safari HLS with --cookies")
-	}
-	for i, s := range s4k {
-		if !hasArg(s.Args, "TSVN_FMT|") {
-			t.Fatalf("2160p strategy %d missing TSVN_FMT print", i+1)
+	for _, q := range []string{"1080p", "2160p"} {
+		strats := buildDownloadStrategies("https://www.youtube.com/watch?v=jNQXAC9IVRw", q, "/tmp/out", "/tmp/cookies.txt", "/usr/bin/ffmpeg")
+		if len(strats) != 4 {
+			t.Fatalf("%s: expected 4 strategies, got %d", q, len(strats))
 		}
-		if !hasArg(s.Args, "-fflags +genpts") {
-			t.Fatalf("2160p strategy %d missing -fflags +genpts", i+1)
+		if strats[0].Name != "ytdlp-default" || strats[1].Name != "web_safari-hls" || strats[2].Name != "client-alt" || strats[3].Name != "android_vr" {
+			t.Fatalf("%s: unexpected strategy order: %s, %s, %s, %s", q, strats[0].Name, strats[1].Name, strats[2].Name, strats[3].Name)
 		}
-		if !hasArg(s.Args, "-movflags +faststart") {
-			t.Fatalf("2160p strategy %d missing -movflags +faststart", i+1)
+		// Strategy 1 runs pure native yt-dlp default (NO player_client override).
+		if hasArg(strats[0].Args, "player_client=") {
+			t.Fatalf("%s strategy 1 (ytdlp-default) must NOT override player_client", q)
 		}
-		if !hasArg(s.Args, "--concurrent-fragments") {
-			t.Fatalf("2160p strategy %d missing --concurrent-fragments", i+1)
+		if !hasArg(strats[0].Args, "-hdr") {
+			t.Fatalf("%s strategy 1 missing -hdr sort preference", q)
 		}
-	}
-
-	// 1080p: web_safari HLS first preferring H.264 avc1, then android_vr (no cookies), then fallback-auto.
-	s1080 := buildDownloadStrategies("https://www.youtube.com/watch?v=jNQXAC9IVRw", "1080p", "/tmp/out", "/tmp/cookies.txt", "/usr/bin/ffmpeg")
-	if len(s1080) != 3 {
-		t.Fatalf("expected 3 strategies for 1080p, got %d", len(s1080))
-	}
-	if s1080[0].Name != "web_safari-hls" || s1080[1].Name != "android_vr" || s1080[2].Name != "fallback-auto" {
-		t.Fatalf("unexpected 1080p strategy order: %s, %s, %s", s1080[0].Name, s1080[1].Name, s1080[2].Name)
-	}
-	if !hasArg(s1080[0].Args, "vcodec^=avc1") {
-		t.Fatalf("1080p strategy 1 must prefer avc1 H.264")
-	}
-	if hasArg(s1080[1].Args, "--cookies") {
-		t.Fatalf("1080p android_vr strategy must NOT pass --cookies")
+		// Strategy 2 uses strict web_safari HLS (m3u8) with --no-cache-dir.
+		if !hasArg(strats[1].Args, "youtube:player_client=web_safari") || !hasArg(strats[1].Args, "protocol^=m3u8") || !hasArg(strats[1].Args, "--no-cache-dir") {
+			t.Fatalf("%s strategy 2 must use web_safari HLS with --no-cache-dir", q)
+		}
+		// Strategy 3 uses default,-mweb with --no-cache-dir.
+		if !hasArg(strats[2].Args, "default,-mweb") || !hasArg(strats[2].Args, "--no-cache-dir") {
+			t.Fatalf("%s strategy 3 must use default,-mweb with --no-cache-dir", q)
+		}
+		// Strategy 4 uses android_vr WITHOUT --cookies and with --no-cache-dir.
+		if !hasArg(strats[3].Args, "youtube:player_client=android_vr") || !hasArg(strats[3].Args, "--no-cache-dir") {
+			t.Fatalf("%s strategy 4 must use android_vr with --no-cache-dir", q)
+		}
+		if hasArg(strats[3].Args, "--cookies") {
+			t.Fatalf("%s strategy 4 (android_vr) must NOT pass --cookies", q)
+		}
+		for i, s := range strats {
+			if !hasArg(s.Args, "TSVN_FMT|") {
+				t.Fatalf("%s strategy %d missing TSVN_FMT print", q, i+1)
+			}
+			if !hasArg(s.Args, "-fflags +genpts") {
+				t.Fatalf("%s strategy %d missing -fflags +genpts", q, i+1)
+			}
+			if !hasArg(s.Args, "-movflags +faststart") {
+				t.Fatalf("%s strategy %d missing -movflags +faststart", q, i+1)
+			}
+		}
 	}
 }
 

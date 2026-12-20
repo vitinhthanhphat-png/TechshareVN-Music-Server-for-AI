@@ -1730,26 +1730,64 @@
 
     [$('player-video'), $('player-audio')].forEach((mediaEl) => {
       if (!mediaEl) return;
-      mediaEl.addEventListener('timeupdate', syncTimelineUI);
+      let waitTimer = null;
+      let lastTime = 0;
+      const clearWaitOverlay = () => {
+        if (waitTimer) {
+          window.clearTimeout(waitTimer);
+          waitTimer = null;
+        }
+        setPlayerLoading(false);
+      };
+
+      mediaEl.addEventListener('loadstart', () => { lastTime = 0; });
+      mediaEl.addEventListener('emptied', () => { lastTime = 0; clearWaitOverlay(); });
+      mediaEl.addEventListener('timeupdate', () => {
+        syncTimelineUI();
+        if (mediaEl === getActiveMediaEl() && !mediaEl.paused && (mediaEl.currentTime > lastTime + 0.04 || mediaEl.readyState >= 3)) {
+          clearWaitOverlay();
+        }
+        lastTime = mediaEl.currentTime || 0;
+      });
       mediaEl.addEventListener('play', syncTimelineUI);
-      mediaEl.addEventListener('pause', syncTimelineUI);
+      mediaEl.addEventListener('pause', () => {
+        syncTimelineUI();
+        if (mediaEl === getActiveMediaEl()) clearWaitOverlay();
+      });
       mediaEl.addEventListener('ended', () => {
         syncTimelineUI();
         if (mediaEl === getActiveMediaEl()) {
+          clearWaitOverlay();
           playNextTrack(true);
         }
       });
       mediaEl.addEventListener('waiting', () => {
-        if (mediaEl === getActiveMediaEl()) setPlayerLoading(true, 'Đang đệm dữ liệu...');
+        if (mediaEl !== getActiveMediaEl()) return;
+        if (waitTimer) window.clearTimeout(waitTimer);
+        waitTimer = window.setTimeout(() => {
+          waitTimer = null;
+          if (mediaEl === getActiveMediaEl() && !mediaEl.paused && mediaEl.readyState < 3) {
+            setPlayerLoading(true, 'Đang đệm dữ liệu...');
+          }
+        }, 350);
       });
       mediaEl.addEventListener('playing', () => {
         if (mediaEl === getActiveMediaEl()) {
-          setPlayerLoading(false);
+          clearWaitOverlay();
           syncTimelineUI();
         }
       });
       mediaEl.addEventListener('canplay', () => {
-        if (mediaEl === getActiveMediaEl()) setPlayerLoading(false);
+        if (mediaEl === getActiveMediaEl()) clearWaitOverlay();
+      });
+      mediaEl.addEventListener('canplaythrough', () => {
+        if (mediaEl === getActiveMediaEl()) clearWaitOverlay();
+      });
+      mediaEl.addEventListener('seeked', () => {
+        if (mediaEl === getActiveMediaEl()) clearWaitOverlay();
+      });
+      mediaEl.addEventListener('error', () => {
+        if (mediaEl === getActiveMediaEl()) clearWaitOverlay();
       });
       mediaEl.addEventListener('loadedmetadata', () => {
         if (mediaEl === getActiveMediaEl()) {

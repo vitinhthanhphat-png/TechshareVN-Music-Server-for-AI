@@ -602,9 +602,7 @@ def _handle_inspect_formats(req):
     tmp_cookie, has_cookie = _snapshot_cookiefile()
     if has_cookie:
         opts["cookiefile"] = tmp_cookie
-        opts["extractor_args"] = {"youtube": {"player_client": ["web_safari", "mweb", "web", "default"]}}
-    else:
-        opts["extractor_args"] = {"youtube": {"player_client": ["web_safari", "android_vr", "mweb", "web", "default"]}}
+    opts["extractor_args"] = {"youtube": {"player_client": ["default", "web_safari"]}}
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(page_url, download=False)
