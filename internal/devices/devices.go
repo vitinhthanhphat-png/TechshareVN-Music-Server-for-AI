@@ -31,6 +31,8 @@ type ClientRecord struct {
 	IP            string `json:"ip"`
 	Name          string `json:"name"`
 	Blocked       bool   `json:"blocked"`
+	Approved      bool   `json:"approved"`
+	Pending       bool   `json:"pending"`
 	UserAgent     string `json:"user_agent"`
 	DeviceID      string `json:"device_id"`
 	DeviceName    string `json:"device_name"`
@@ -228,6 +230,50 @@ func (m *Manager) IsIPBlocked(ip string) bool {
 	return ok && c.Blocked
 }
 
+// IsIPApproved reports whether the given IP address has been explicitly approved and is not blocked.
+func (m *Manager) IsIPApproved(ip string) bool {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.clients[ip]
+	return ok && c.Approved && !c.Blocked
+}
+
+// RecordAttempt records a rejected or pending connection attempt so admins can inspect and approve/block the IP.
+func (m *Manager) RecordAttempt(ip, ua, path, detail string, markPending bool) {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	ua = truncateStr(strings.TrimSpace(ua), maxUserAgentLen)
+	action := truncateStr(strings.TrimSpace(path), 32)
+	track := truncateStr(strings.TrimSpace(detail), maxTrackLen)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	c := m.getOrCreateClientLocked(ip, now)
+	if ua != "" {
+		c.UserAgent = ua
+	}
+	c.LastSeen = now
+	if action != "" {
+		c.LastAction = action
+	}
+	if track != "" {
+		c.LastTrack = track
+	}
+	if markPending && !c.Blocked && !c.Approved {
+		c.Pending = true
+	}
+	m.evictExcessClientsLocked()
+	m.dirty = true
+}
+
 // RecordActivity records lightweight non-stream requests (health, search, radio, voice).
 func (m *Manager) RecordActivity(ip, ua, deviceID, action, track string) {
 	ip = strings.TrimSpace(ip)
@@ -375,18 +421,22 @@ func (m *Manager) BeginStream(ip, ua, deviceID, action, track string, bypassBloc
 }
 
 // Snapshot returns copies of all clients and device keys sorted for display, plus summary counts.
-func (m *Manager) Snapshot() ([]ClientRecord, []DeviceKey, int, int) {
+func (m *Manager) Snapshot() ([]ClientRecord, []DeviceKey, int, int, int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	clients := make([]ClientRecord, 0, len(m.clients))
 	activeClients := 0
+	pendingCount := 0
 	blockedCount := 0
 	for _, c := range m.clients {
 		cp := *c
 		clients = append(clients, cp)
 		if c.ActiveStreams > 0 {
 			activeClients++
+		}
+		if c.Pending && !c.Blocked && !c.Approved {
+			pendingCount++
 		}
 		if c.Blocked {
 			blockedCount++
@@ -395,6 +445,9 @@ func (m *Manager) Snapshot() ([]ClientRecord, []DeviceKey, int, int) {
 	sort.Slice(clients, func(i, j int) bool {
 		if (clients[i].ActiveStreams > 0) != (clients[j].ActiveStreams > 0) {
 			return clients[i].ActiveStreams > 0
+		}
+		if (clients[i].Pending && !clients[i].Blocked) != (clients[j].Pending && !clients[j].Blocked) {
+			return clients[i].Pending && !clients[i].Blocked
 		}
 		if clients[i].LastSeen != clients[j].LastSeen {
 			return clients[i].LastSeen > clients[j].LastSeen
@@ -417,11 +470,11 @@ func (m *Manager) Snapshot() ([]ClientRecord, []DeviceKey, int, int) {
 		return keys[i].Name < keys[j].Name
 	})
 
-	return clients, keys, activeClients, blockedCount
+	return clients, keys, activeClients, pendingCount, blockedCount
 }
 
-// UpdateClient sets label and/or block status for an IP (creates record if not seen yet).
-func (m *Manager) UpdateClient(ip string, name *string, blocked *bool) (ClientRecord, error) {
+// UpdateClient sets label, block status, and/or approval status for an IP (creates record if not seen yet).
+func (m *Manager) UpdateClient(ip string, name *string, blocked *bool, approved *bool) (ClientRecord, error) {
 	ip = strings.TrimSpace(ip)
 	if ip == "" {
 		return ClientRecord{}, errors.New("ip is required")
@@ -435,8 +488,23 @@ func (m *Manager) UpdateClient(ip string, name *string, blocked *bool) (ClientRe
 	if name != nil {
 		c.Name = truncateStr(strings.TrimSpace(*name), maxNameLen)
 	}
+	if approved != nil {
+		if *approved {
+			c.Approved = true
+			c.Pending = false
+			c.Blocked = false
+		} else {
+			c.Approved = false
+		}
+	}
 	if blocked != nil {
-		c.Blocked = *blocked
+		if *blocked {
+			c.Blocked = true
+			c.Pending = false
+			c.Approved = false
+		} else {
+			c.Blocked = false
+		}
 	}
 	if err := m.saveLocked(); err != nil {
 		return ClientRecord{}, err
@@ -584,7 +652,7 @@ func (m *Manager) evictExcessClientsLocked() {
 	}
 	var evictable []candidate
 	for _, c := range m.clients {
-		if c.Name == "" && !c.Blocked && c.ActiveStreams == 0 {
+		if c.Name == "" && !c.Blocked && !c.Pending && !c.Approved && c.ActiveStreams == 0 {
 			evictable = append(evictable, candidate{ip: c.IP, lastSeen: c.LastSeen})
 		}
 	}

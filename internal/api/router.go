@@ -201,21 +201,35 @@ func (s *Server) public(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		clientIP := auth.ClientIP(r)
-		if !s.authMgr.IsAuthenticated(r) && s.devMgr.IsIPBlocked(clientIP) {
+		isLoopbackHealth := r.URL.Path == "/health" && (clientIP == "127.0.0.1" || clientIP == "::1")
+		isAdmin := s.authMgr.IsAuthenticated(r)
+		hasKey, _ := r.Context().Value(ctxKeyHasKey).(bool)
+		deviceID, _ := r.Context().Value(ctxKeyDeviceID).(string)
+		cfg := s.store.Get()
+
+		if !isAdmin && s.devMgr.IsIPBlocked(clientIP) {
 			s.log.Warn("forbidden (blocked IP) from %s on %s", clientIP, r.URL.Path)
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "device blocked"})
 			return
 		}
 		if !s.checkBridgeAccess(r) {
+			if !isLoopbackHealth {
+				s.devMgr.RecordAttempt(clientIP, r.UserAgent(), r.URL.Path, requestDetail(r), false)
+			}
 			s.log.Warn("forbidden (missing/invalid key) from %s on %s", clientIP, r.URL.Path)
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 			return
 		}
-		deviceID, _ := r.Context().Value(ctxKeyDeviceID).(string)
+		if !hasKey && !isAdmin && cfg.RequireDeviceApproval && !isLoopbackHealth && !s.devMgr.IsIPApproved(clientIP) {
+			s.devMgr.RecordAttempt(clientIP, r.UserAgent(), r.URL.Path, requestDetail(r), true)
+			s.log.Warn("pending approval: IP %s on %s", clientIP, r.URL.Path)
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "device pending approval"})
+			return
+		}
 		switch r.URL.Path {
 		case "/health":
 			// Only record external/device health checks when called via key or non-loopback so Docker healthcheck stays quiet.
-			if deviceID != "" || (clientIP != "127.0.0.1" && clientIP != "::1") {
+			if deviceID != "" || !isLoopbackHealth {
 				s.devMgr.RecordActivity(clientIP, r.UserAgent(), deviceID, "health", "")
 			}
 		case "/search":
@@ -656,35 +670,37 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	runtime.ReadMemStats(&ms)
 	musicCount, musicBytes := s.lib.Stats()
 	cookies := s.store.CookiesInfo()
-	_, _, activeDevices, _ := s.devMgr.Snapshot()
+	_, _, activeDevices, pendingDevices, _ := s.devMgr.Snapshot()
 
-	lanIP := detectLANIP()
-	lanURL := fmt.Sprintf("http://%s:%d", lanIP, s.port)
-	extTemplate := fmt.Sprintf("https://<your-domain>/k/%s", cfg.BridgeKey)
+	lanURL, extBase := resolveBaseURLs(r, cfg, s.port)
+	extTemplate := fmt.Sprintf("%s/k/%s", extBase, cfg.BridgeKey)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"app_name":              config.AppName,
-		"version":               config.AppVersion,
-		"arch":                  runtime.GOARCH,
-		"go_version":            runtime.Version(),
-		"ytdlp_version":         s.ytdlpMgr.Version(),
-		"ffmpeg_ok":             s.ffmpegOK,
-		"deno_ok":               s.ytdlpMgr.HasDeno(),
-		"cookies_active":        cookies.Exists,
-		"uptime_sec":            int64(time.Since(s.startedAt).Seconds()),
-		"mem_alloc_mb":          float64(ms.Alloc) / (1024 * 1024),
-		"mem_sys_mb":            float64(ms.Sys) / (1024 * 1024),
-		"active_streams":        s.streamer.Active(),
-		"active_devices":        activeDevices,
-		"max_streams":           s.streamer.MaxStreams(),
-		"music_count":           musicCount,
-		"music_bytes":           musicBytes,
-		"bridge_key":            cfg.BridgeKey,
-		"require_key_on_lan":    cfg.RequireKeyOnLAN,
-		"github_repo":           cfg.GitHubRepo,
-		"has_previous":          s.updater.HasPrevious(),
-		"lan_url":               lanURL,
-		"external_url_template": extTemplate,
+		"app_name":                config.AppName,
+		"version":                 config.AppVersion,
+		"arch":                    runtime.GOARCH,
+		"go_version":              runtime.Version(),
+		"ytdlp_version":           s.ytdlpMgr.Version(),
+		"ffmpeg_ok":               s.ffmpegOK,
+		"deno_ok":                 s.ytdlpMgr.HasDeno(),
+		"cookies_active":          cookies.Exists,
+		"uptime_sec":              int64(time.Since(s.startedAt).Seconds()),
+		"mem_alloc_mb":            float64(ms.Alloc) / (1024 * 1024),
+		"mem_sys_mb":              float64(ms.Sys) / (1024 * 1024),
+		"active_streams":          s.streamer.Active(),
+		"active_devices":          activeDevices,
+		"pending_devices":         pendingDevices,
+		"max_streams":             s.streamer.MaxStreams(),
+		"music_count":             musicCount,
+		"music_bytes":             musicBytes,
+		"bridge_key":              cfg.BridgeKey,
+		"require_key_on_lan":      cfg.RequireKeyOnLAN,
+		"require_device_approval": cfg.RequireDeviceApproval,
+		"lan_url_override":        cfg.LANURL,
+		"github_repo":             cfg.GitHubRepo,
+		"has_previous":            s.updater.HasPrevious(),
+		"lan_url":                 lanURL,
+		"external_url_template":   extTemplate,
 	})
 }
 
@@ -935,29 +951,43 @@ func (s *Server) handleAdminUpdatesRollback(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleAdminSettingsGet(w http.ResponseWriter, r *http.Request) {
 	cfg := s.store.Get()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"bridge_key":             cfg.BridgeKey,
-		"require_key_on_lan":     cfg.RequireKeyOnLAN,
-		"max_concurrent_streams": cfg.MaxConcurrentStreams,
-		"github_repo":            cfg.GitHubRepo,
-		"auto_update_ytdlp":      cfg.AutoUpdateYtDlp,
-		"auto_update_hour":       cfg.AutoUpdateHour,
-		"custom_radios":          cfg.CustomRadios,
+		"bridge_key":              cfg.BridgeKey,
+		"require_key_on_lan":      cfg.RequireKeyOnLAN,
+		"require_device_approval": cfg.RequireDeviceApproval,
+		"lan_url":                 cfg.LANURL,
+		"max_concurrent_streams":  cfg.MaxConcurrentStreams,
+		"github_repo":             cfg.GitHubRepo,
+		"auto_update_ytdlp":       cfg.AutoUpdateYtDlp,
+		"auto_update_hour":        cfg.AutoUpdateHour,
+		"custom_radios":           cfg.CustomRadios,
 	})
 }
 
 func (s *Server) handleAdminSettingsSave(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		RequireKeyOnLAN      *bool                 `json:"require_key_on_lan"`
-		MaxConcurrentStreams *int                  `json:"max_concurrent_streams"`
-		GitHubRepo           *string               `json:"github_repo"`
-		AutoUpdateYtDlp      *bool                 `json:"auto_update_ytdlp"`
-		AutoUpdateHour       *int                  `json:"auto_update_hour"`
-		CustomRadios         []config.RadioStation `json:"custom_radios"`
-		RotateBridgeKey      bool                  `json:"rotate_bridge_key"`
+		RequireKeyOnLAN       *bool                 `json:"require_key_on_lan"`
+		RequireDeviceApproval *bool                 `json:"require_device_approval"`
+		LANURL                *string               `json:"lan_url"`
+		MaxConcurrentStreams  *int                  `json:"max_concurrent_streams"`
+		GitHubRepo            *string               `json:"github_repo"`
+		AutoUpdateYtDlp       *bool                 `json:"auto_update_ytdlp"`
+		AutoUpdateHour        *int                  `json:"auto_update_hour"`
+		CustomRadios          []config.RadioStation `json:"custom_radios"`
+		RotateBridgeKey       bool                  `json:"rotate_bridge_key"`
 	}
 	if err := decodeJSONBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 		return
+	}
+
+	if body.LANURL != nil {
+		trimmed := strings.TrimRight(strings.TrimSpace(*body.LANURL), "/")
+		if trimmed != "" {
+			if _, err := security.ValidateScheme(trimmed); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "lan_url must start with http:// or https://"})
+				return
+			}
+		}
 	}
 
 	if body.GitHubRepo != nil {
@@ -996,6 +1026,12 @@ func (s *Server) handleAdminSettingsSave(w http.ResponseWriter, r *http.Request)
 	err := s.store.Update(func(cfg *config.Settings) error {
 		if body.RequireKeyOnLAN != nil {
 			cfg.RequireKeyOnLAN = *body.RequireKeyOnLAN
+		}
+		if body.RequireDeviceApproval != nil {
+			cfg.RequireDeviceApproval = *body.RequireDeviceApproval
+		}
+		if body.LANURL != nil {
+			cfg.LANURL = strings.TrimRight(strings.TrimSpace(*body.LANURL), "/")
 		}
 		if body.MaxConcurrentStreams != nil {
 			cfg.MaxConcurrentStreams = config.ClampStreams(*body.MaxConcurrentStreams)
@@ -1043,45 +1079,58 @@ func (s *Server) handleAdminSettingsSave(w http.ResponseWriter, r *http.Request)
 	s.log.Info("settings updated by admin")
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"bridge_key":             cfg.BridgeKey,
-		"require_key_on_lan":     cfg.RequireKeyOnLAN,
-		"max_concurrent_streams": cfg.MaxConcurrentStreams,
-		"github_repo":            cfg.GitHubRepo,
-		"auto_update_ytdlp":      cfg.AutoUpdateYtDlp,
-		"auto_update_hour":       cfg.AutoUpdateHour,
-		"custom_radios":          cfg.CustomRadios,
+		"bridge_key":              cfg.BridgeKey,
+		"require_key_on_lan":      cfg.RequireKeyOnLAN,
+		"require_device_approval": cfg.RequireDeviceApproval,
+		"lan_url":                 cfg.LANURL,
+		"max_concurrent_streams":  cfg.MaxConcurrentStreams,
+		"github_repo":             cfg.GitHubRepo,
+		"auto_update_ytdlp":       cfg.AutoUpdateYtDlp,
+		"auto_update_hour":        cfg.AutoUpdateHour,
+		"custom_radios":           cfg.CustomRadios,
 	})
 }
 
 // ===================== Web Admin Device Management =====================
 
 func (s *Server) handleAdminDevicesGet(w http.ResponseWriter, r *http.Request) {
-	clients, keys, activeClients, blockedCount := s.devMgr.Snapshot()
-	lanIP := detectLANIP()
+	cfg := s.store.Get()
+	clients, keys, activeClients, pendingCount, blockedCount := s.devMgr.Snapshot()
+	lanURL, extBase := resolveBaseURLs(r, cfg, s.port)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"clients":           clients,
-		"keys":              keys,
-		"active_clients":    activeClients,
-		"blocked_count":     blockedCount,
-		"lan_base_url":      fmt.Sprintf("http://%s:%d", lanIP, s.port),
-		"external_base_url": "https://<your-domain>",
+		"clients":                 clients,
+		"keys":                    keys,
+		"active_clients":          activeClients,
+		"pending_count":           pendingCount,
+		"blocked_count":           blockedCount,
+		"require_device_approval": cfg.RequireDeviceApproval,
+		"lan_base_url":            lanURL,
+		"external_base_url":       extBase,
 	})
 }
 
 func (s *Server) handleAdminDeviceClientUpdate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		IP      string  `json:"ip"`
-		Name    *string `json:"name"`
-		Blocked *bool   `json:"blocked"`
+		IP       string  `json:"ip"`
+		Name     *string `json:"name"`
+		Blocked  *bool   `json:"blocked"`
+		Approved *bool   `json:"approved"`
 	}
 	if err := decodeJSONBody(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
 		return
 	}
-	rec, err := s.devMgr.UpdateClient(body.IP, body.Name, body.Blocked)
+	rec, err := s.devMgr.UpdateClient(body.IP, body.Name, body.Blocked, body.Approved)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	if body.Approved != nil {
+		if *body.Approved {
+			s.log.Info("admin approved IP %s (%s)", rec.IP, rec.Name)
+		} else {
+			s.log.Info("admin revoked approval for IP %s (%s)", rec.IP, rec.Name)
+		}
 	}
 	if body.Blocked != nil {
 		if *body.Blocked {
@@ -1210,6 +1259,41 @@ func isExternalRequest(r *http.Request) bool {
 	}
 	addr = addr.Unmap()
 	return !(addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast())
+}
+
+func requestDetail(r *http.Request) string {
+	q := r.URL.Query()
+	for _, k := range []string{"q", "song", "id", "f", "url"} {
+		if v := strings.TrimSpace(q.Get(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func resolveBaseURLs(r *http.Request, cfg config.Settings, port int) (lanURL string, extBase string) {
+	override := strings.TrimRight(strings.TrimSpace(cfg.LANURL), "/")
+	if override != "" {
+		lanURL = override
+	} else if !auth.IsHTTPS(r) && strings.TrimSpace(r.Host) != "" {
+		hostOnly := r.Host
+		if h, _, err := net.SplitHostPort(r.Host); err == nil {
+			hostOnly = h
+		}
+		lower := strings.ToLower(strings.Trim(hostOnly, "[]"))
+		if lower != "" && lower != "localhost" && lower != "127.0.0.1" && lower != "::1" {
+			lanURL = "http://" + r.Host
+		}
+	}
+	if lanURL == "" {
+		lanURL = fmt.Sprintf("http://%s:%d", detectLANIP(), port)
+	}
+	if auth.IsHTTPS(r) && strings.TrimSpace(r.Host) != "" {
+		extBase = "https://" + r.Host
+	} else {
+		extBase = "https://<your-domain>"
+	}
+	return lanURL, extBase
 }
 
 func detectLANIP() string {

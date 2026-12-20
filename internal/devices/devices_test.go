@@ -100,7 +100,7 @@ func TestIPBlockAndStreamLimits(t *testing.T) {
 		t.Fatalf("expected 429 limit reached, got %d", status)
 	}
 
-	clients, keys, activeClients, _ := mgr.Snapshot()
+	clients, keys, activeClients, _, _ := mgr.Snapshot()
 	if activeClients != 1 || len(clients) != 1 || clients[0].CurrentTrack != "Song A" {
 		t.Fatalf("unexpected snapshot before release: active=%d clients=%+v", activeClients, clients)
 	}
@@ -112,7 +112,7 @@ func TestIPBlockAndStreamLimits(t *testing.T) {
 	rel1()
 	rel1()
 
-	clients, keys, activeClients, _ = mgr.Snapshot()
+	clients, keys, activeClients, _, _ = mgr.Snapshot()
 	if activeClients != 0 || clients[0].ActiveStreams != 0 || clients[0].CurrentTrack != "" {
 		t.Fatalf("unexpected snapshot after release: active=%d clients=%+v", activeClients, clients)
 	}
@@ -123,7 +123,7 @@ func TestIPBlockAndStreamLimits(t *testing.T) {
 	// Block IP and confirm non-bypass stream is rejected.
 	blocked := true
 	label := "Bad Client"
-	if _, err := mgr.UpdateClient("192.168.1.50", &label, &blocked); err != nil {
+	if _, err := mgr.UpdateClient("192.168.1.50", &label, &blocked, nil); err != nil {
 		t.Fatalf("UpdateClient: %v", err)
 	}
 	if !mgr.IsIPBlocked("192.168.1.50") {
@@ -153,8 +153,50 @@ func TestEvictExcessUnnamedClients(t *testing.T) {
 		ip := fmt.Sprintf("10.0.%d.%d", i/250, (i%250)+1)
 		mgr.RecordActivity(ip, "TestAgent", "", "health", "")
 	}
-	clients, _, _, _ := mgr.Snapshot()
+	clients, _, _, _, _ := mgr.Snapshot()
 	if len(clients) > maxPassiveClients {
 		t.Fatalf("expected at most %d clients after eviction, got %d", maxPassiveClients, len(clients))
+	}
+}
+
+func TestDeviceApprovalWorkflow(t *testing.T) {
+	dir := t.TempDir()
+	mgr, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	mgr.RecordAttempt("192.168.1.88", "R1/1.0", "/search", "lac troi", true)
+	if mgr.IsIPApproved("192.168.1.88") {
+		t.Fatal("expected IP not approved yet")
+	}
+	clients, _, _, pendingCount, blockedCount := mgr.Snapshot()
+	if pendingCount != 1 || blockedCount != 0 || len(clients) != 1 || !clients[0].Pending {
+		t.Fatalf("unexpected pending snapshot: pending=%d blocked=%d clients=%+v", pendingCount, blockedCount, clients)
+	}
+
+	// Approve the IP.
+	approved := true
+	rec, err := mgr.UpdateClient("192.168.1.88", nil, nil, &approved)
+	if err != nil {
+		t.Fatalf("UpdateClient approve: %v", err)
+	}
+	if !rec.Approved || rec.Pending || rec.Blocked || !mgr.IsIPApproved("192.168.1.88") {
+		t.Fatalf("expected approved state, got %+v", rec)
+	}
+	_, _, _, pendingCount, _ = mgr.Snapshot()
+	if pendingCount != 0 {
+		t.Fatalf("expected 0 pending after approval, got %d", pendingCount)
+	}
+
+	// Blocking clears approved & pending.
+	blocked := true
+	rec, err = mgr.UpdateClient("192.168.1.88", nil, &blocked, nil)
+	if err != nil {
+		t.Fatalf("UpdateClient block: %v", err)
+	}
+	if !rec.Blocked || rec.Approved || rec.Pending || mgr.IsIPApproved("192.168.1.88") {
+		t.Fatalf("expected blocked to clear approved/pending, got %+v", rec)
 	}
 }

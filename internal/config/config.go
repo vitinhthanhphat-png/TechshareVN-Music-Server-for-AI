@@ -16,7 +16,7 @@ import (
 )
 
 // AppVersion is overridden at build time via -ldflags "-X github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/config.AppVersion=..."
-var AppVersion = "1.0.3"
+var AppVersion = "1.0.4"
 
 // AppName is the display name of the server.
 const AppName = "TechshareVN - Music Server for AI"
@@ -36,8 +36,10 @@ type Settings struct {
 	BridgeKey            string         `json:"bridge_key"`
 	AdminPassHash        string         `json:"admin_pass_hash"`
 	SessionSecret        string         `json:"session_secret"`
-	RequireKeyOnLAN      bool           `json:"require_key_on_lan"`
-	MaxConcurrentStreams int            `json:"max_concurrent_streams"`
+	RequireKeyOnLAN       bool           `json:"require_key_on_lan"`
+	RequireDeviceApproval bool           `json:"require_device_approval"`
+	LANURL                string         `json:"lan_url"`
+	MaxConcurrentStreams  int            `json:"max_concurrent_streams"`
 	GitHubRepo           string         `json:"github_repo"`
 	AutoUpdateYtDlp      bool           `json:"auto_update_ytdlp"`
 	AutoUpdateHour       int            `json:"auto_update_hour"`
@@ -125,6 +127,7 @@ func Load() (*Store, error) {
 	}
 
 	s := Settings{
+		LANURL:               strings.TrimRight(strings.TrimSpace(os.Getenv("LAN_URL")), "/"),
 		MaxConcurrentStreams: defaultStreams,
 		GitHubRepo:           defaultRepo,
 		AutoUpdateYtDlp:      true,

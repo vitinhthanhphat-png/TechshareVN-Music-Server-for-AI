@@ -724,10 +724,18 @@
         : 'Nên nạp để tránh bị chặn bot';
 
       const activeDevicesCount = Number(d.active_devices) || 0;
+      const pendingDevicesCount = Number(d.pending_devices) || 0;
       const devBadge = $('nav-devices-badge');
       if (devBadge) {
-        devBadge.textContent = String(activeDevicesCount);
-        devBadge.classList.toggle('hidden', activeDevicesCount === 0);
+        if (pendingDevicesCount > 0) {
+          devBadge.textContent = `${pendingDevicesCount}!`;
+          devBadge.className = 'badge badge--warning';
+        } else if (activeDevicesCount > 0) {
+          devBadge.textContent = String(activeDevicesCount);
+          devBadge.className = 'badge badge--accent';
+        } else {
+          devBadge.classList.add('hidden');
+        }
       }
 
       const alloc = Number(d.mem_alloc_mb);
@@ -1933,6 +1941,7 @@
     $('set-require-key-lan').checked = Boolean(s.require_key_on_lan);
     $('set-max-streams').value = Number(s.max_concurrent_streams) || 6;
     $('set-github-repo').value = s.github_repo || '';
+    $('set-lan-url').value = s.lan_url || '';
 
     state.customRadios = Array.isArray(s.custom_radios)
       ? s.custom_radios.map((r) => ({
@@ -2069,6 +2078,7 @@
             require_key_on_lan: $('set-require-key-lan').checked,
             max_concurrent_streams: maxStreams,
             github_repo: $('set-github-repo').value.trim(),
+            lan_url: $('set-lan-url').value.trim(),
           },
         });
         renderSettings(updated);
@@ -2184,13 +2194,58 @@
 
   function renderDevices(data) {
     const activeCount = Number(data.active_clients) || 0;
+    const pendingCount = Number(data.pending_count) || 0;
     const blockedCount = Number(data.blocked_count) || 0;
+    const approvalMode = Boolean(data.require_device_approval);
+    $('dev-require-approval').checked = approvalMode;
     $('dev-stat-active').textContent = `Đang phát: ${activeCount}`;
+    const pendingBadge = $('dev-stat-pending');
+    pendingBadge.textContent = `Chờ duyệt: ${pendingCount}`;
+    pendingBadge.classList.toggle('hidden', pendingCount === 0);
     $('dev-stat-blocked').textContent = `Đã chặn: ${blockedCount}`;
     const devBadge = $('nav-devices-badge');
     if (devBadge) {
-      devBadge.textContent = String(activeCount);
-      devBadge.classList.toggle('hidden', activeCount === 0);
+      if (pendingCount > 0) {
+        devBadge.textContent = `${pendingCount}!`;
+        devBadge.className = 'badge badge--warning';
+      } else if (activeCount > 0) {
+        devBadge.textContent = String(activeCount);
+        devBadge.className = 'badge badge--accent';
+      } else {
+        devBadge.classList.add('hidden');
+      }
+    }
+
+    const clients = Array.isArray(data.clients) ? data.clients : [];
+    const pendingClients = clients.filter((c) => c.pending && !c.blocked && !c.approved);
+    const pendingCard = $('dev-pending-card');
+    const pendingList = $('dev-pending-list');
+    pendingCard.classList.toggle('hidden', pendingClients.length === 0);
+    if (pendingClients.length > 0) {
+      pendingList.innerHTML = pendingClients.map((c) => `
+        <div class="dev-item dev-item--pending">
+          <div class="dev-item-head">
+            <div class="dev-item-title-wrap">
+              <div class="dev-item-title-row">
+                <span class="dev-item-title">${escapeHtml(c.name || c.ip)}</span>
+                <span class="badge badge--neutral mono">${escapeHtml(c.ip)}</span>
+                <span class="badge badge--warning">Chờ duyệt</span>
+              </div>
+              <div class="dev-item-meta">
+                <span>Yêu cầu gần nhất: <code class="mono">${escapeHtml(c.last_action || '--')}</code></span>
+                ${c.last_track ? `<span>Nội dung: <strong>${escapeHtml(c.last_track)}</strong></span>` : ''}
+                <span>Lúc: ${escapeHtml(formatRelativeTime(c.last_seen))}</span>
+              </div>
+              ${c.user_agent ? `<div class="dev-item-meta"><span>UA: <span class="mono">${escapeHtml(c.user_agent)}</span></span></div>` : ''}
+            </div>
+            <div class="dev-actions">
+              <button type="button" class="btn btn--primary btn--sm" data-dev-action="approve-client" data-ip="${escapeHtml(c.ip)}" data-approved="1">Chấp nhận</button>
+              <button type="button" class="btn btn--danger-soft btn--sm" data-dev-action="toggle-block" data-ip="${escapeHtml(c.ip)}" data-blocked="0">Chặn IP</button>
+            </div>
+          </div>
+        </div>`).join('');
+    } else {
+      pendingList.innerHTML = '';
     }
 
     const lanBase = data.lan_base_url || window.location.origin;
@@ -2247,7 +2302,6 @@
       }).join('');
     }
 
-    const clients = Array.isArray(data.clients) ? data.clients : [];
     const clientsEl = $('dev-clients-list');
 
     if (clients.length === 0) {
@@ -2257,11 +2311,19 @@
         const isPlaying = (Number(c.active_streams) || 0) > 0;
         let statusBadge = '<span class="badge badge--neutral">Chờ</span>';
         if (c.blocked) statusBadge = '<span class="badge badge--danger">Đã chặn</span>';
+        else if (c.pending && !c.approved) statusBadge = '<span class="badge badge--warning">Chờ duyệt</span>';
         else if (isPlaying) statusBadge = `<span class="badge badge--accent">Đang phát (${Number(c.active_streams)})</span>`;
+        else if (c.approved) statusBadge = '<span class="badge badge--success">Đã duyệt</span>';
         const displayTitle = c.name || c.device_name || c.ip;
         const trackText = c.current_track || c.last_track || '—';
+        let approveBtn = '';
+        if (!c.blocked && !c.approved && (c.pending || approvalMode)) {
+          approveBtn = `<button type="button" class="btn btn--primary btn--sm" data-dev-action="approve-client" data-ip="${escapeHtml(c.ip)}" data-approved="1">Chấp nhận</button>`;
+        } else if (!c.blocked && c.approved && approvalMode) {
+          approveBtn = `<button type="button" class="btn btn--ghost btn--sm" data-dev-action="approve-client" data-ip="${escapeHtml(c.ip)}" data-approved="0">Thu hồi duyệt</button>`;
+        }
         return `
-          <div class="dev-item ${c.blocked ? 'dev-item--blocked' : ''}">
+          <div class="dev-item ${c.blocked ? 'dev-item--blocked' : (c.pending && !c.approved ? 'dev-item--pending' : '')}">
             <div class="dev-item-head">
               <div class="dev-item-title-wrap">
                 <div class="dev-item-title-row">
@@ -2281,6 +2343,7 @@
                 </div>
               </div>
               <div class="dev-actions">
+                ${approveBtn}
                 <button type="button" class="btn btn--secondary btn--sm" data-dev-action="label-client" data-ip="${escapeHtml(c.ip)}" data-name="${escapeHtml(c.name || '')}">Đặt tên</button>
                 <button type="button" class="btn ${c.blocked ? 'btn--primary' : 'btn--danger-soft'} btn--sm" data-dev-action="toggle-block" data-ip="${escapeHtml(c.ip)}" data-blocked="${c.blocked ? '1' : '0'}">${c.blocked ? 'Mở chặn' : 'Chặn IP'}</button>
                 <button type="button" class="btn btn--ghost btn--sm" data-dev-action="delete-client" data-ip="${escapeHtml(c.ip)}">Xóa</button>
@@ -2322,6 +2385,88 @@
 
   function bindDevices() {
     $('btn-devices-refresh').addEventListener('click', () => loadDevices());
+
+    $('dev-require-approval').addEventListener('change', async (e) => {
+      const enabled = e.target.checked;
+      try {
+        await apiJson('/api/admin/settings', {
+          method: 'POST',
+          body: { require_device_approval: enabled },
+        });
+        showToast(enabled ? 'Đã bật chế độ duyệt thiết bị mới.' : 'Đã tắt chế độ duyệt thiết bị mới.', 'success');
+        await loadDevices({ silent: true });
+      } catch (err) {
+        e.target.checked = !enabled;
+        showToast(`Lưu cài đặt thất bại: ${err.message}`, 'error');
+      }
+    });
+
+    const handleClientAction = async (e) => {
+      const btn = e.target.closest('[data-dev-action]');
+      if (!btn) return;
+      const action = btn.dataset.devAction;
+      const ip = btn.dataset.ip;
+      if (action === 'approve-client') {
+        const approve = btn.dataset.approved === '1';
+        try {
+          await apiJson('/api/admin/devices/client', {
+            method: 'POST',
+            body: { ip, approved: approve },
+          });
+          showToast(approve ? `Đã chấp nhận thiết bị ${ip}!` : `Đã thu hồi quyền của IP ${ip}.`, 'success');
+          await loadDevices({ silent: true });
+        } catch (err) {
+          showToast(`Thao tác thất bại: ${err.message}`, 'error');
+        }
+        return;
+      }
+      if (action === 'label-client') {
+        openEditClientModal(ip, btn.dataset.name || '');
+        return;
+      }
+      if (action === 'toggle-block') {
+        const nextBlocked = btn.dataset.blocked !== '1';
+        if (nextBlocked) {
+          const confirmed = await confirmDialog({
+            title: 'Chặn thiết bị theo IP',
+            message: `Chặn mọi yêu cầu phát nhạc/tìm kiếm từ IP ${ip}?`,
+            okText: 'Chặn IP',
+          });
+          if (!confirmed) return;
+        }
+        try {
+          await apiJson('/api/admin/devices/client', {
+            method: 'POST',
+            body: { ip, blocked: nextBlocked },
+          });
+          showToast(nextBlocked ? `Đã chặn IP ${ip}.` : `Đã mở chặn IP ${ip}.`, 'success');
+          await loadDevices({ silent: true });
+        } catch (err) {
+          showToast(`Thao tác thất bại: ${err.message}`, 'error');
+        }
+        return;
+      }
+      if (action === 'delete-client') {
+        const confirmed = await confirmDialog({
+          title: 'Xóa lịch sử thiết bị',
+          message: `Xóa bản ghi IP ${ip} khỏi danh sách?`,
+          okText: 'Xóa',
+        });
+        if (!confirmed) return;
+        try {
+          await apiJson(`/api/admin/devices/client?ip=${encodeURIComponent(ip)}`, {
+            method: 'DELETE',
+          });
+          showToast(`Đã xóa bản ghi IP ${ip}.`, 'success');
+          await loadDevices({ silent: true });
+        } catch (err) {
+          showToast(`Xóa thất bại: ${err.message}`, 'error');
+        }
+      }
+    };
+
+    $('dev-pending-list').addEventListener('click', handleClientAction);
+    $('dev-clients-list').addEventListener('click', handleClientAction);
 
     $('dev-key-create-form').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -2410,56 +2555,6 @@
           await loadDevices({ silent: true });
         } catch (err) {
           showToast(`Xóa khóa thất bại: ${err.message}`, 'error');
-        }
-      }
-    });
-
-    $('dev-clients-list').addEventListener('click', async (e) => {
-      const btn = e.target.closest('[data-dev-action]');
-      if (!btn) return;
-      const action = btn.dataset.devAction;
-      const ip = btn.dataset.ip;
-      if (action === 'label-client') {
-        openEditClientModal(ip, btn.dataset.name || '');
-        return;
-      }
-      if (action === 'toggle-block') {
-        const nextBlocked = btn.dataset.blocked !== '1';
-        if (nextBlocked) {
-          const confirmed = await confirmDialog({
-            title: 'Chặn thiết bị theo IP',
-            message: `Chặn mọi yêu cầu phát nhạc/tìm kiếm từ IP ${ip}?`,
-            okText: 'Chặn IP',
-          });
-          if (!confirmed) return;
-        }
-        try {
-          await apiJson('/api/admin/devices/client', {
-            method: 'POST',
-            body: { ip, blocked: nextBlocked },
-          });
-          showToast(nextBlocked ? `Đã chặn IP ${ip}.` : `Đã mở chặn IP ${ip}.`, 'success');
-          await loadDevices({ silent: true });
-        } catch (err) {
-          showToast(`Thao tác thất bại: ${err.message}`, 'error');
-        }
-        return;
-      }
-      if (action === 'delete-client') {
-        const confirmed = await confirmDialog({
-          title: 'Xóa lịch sử thiết bị',
-          message: `Xóa bản ghi IP ${ip} khỏi danh sách?`,
-          okText: 'Xóa',
-        });
-        if (!confirmed) return;
-        try {
-          await apiJson(`/api/admin/devices/client?ip=${encodeURIComponent(ip)}`, {
-            method: 'DELETE',
-          });
-          showToast(`Đã xóa bản ghi IP ${ip}.`, 'success');
-          await loadDevices({ silent: true });
-        } catch (err) {
-          showToast(`Xóa thất bại: ${err.message}`, 'error');
         }
       }
     });

@@ -291,12 +291,39 @@
           </div>
           <div class="toolbar">
             <span id="dev-stat-active" class="badge badge--success">Đang phát: 0</span>
+            <span id="dev-stat-pending" class="badge badge--warning hidden">Chờ duyệt: 0</span>
             <span id="dev-stat-blocked" class="badge badge--danger">Đã chặn: 0</span>
             <button id="btn-devices-refresh" type="button" class="btn btn--secondary btn--sm">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg>
               <span>Làm mới</span>
             </button>
           </div>
+        </div>
+
+        <!-- Card 0: Approval Mode Toggle -->
+        <div class="card">
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">Chế độ duyệt thiết bị mới (không cần tạo key)</div>
+              <div class="field-hint">Khi bật, mọi IP mới chưa được duyệt kết nối vào máy chủ sẽ bị tạm chặn và hiện trong mục <strong>Yêu cầu kết nối chờ duyệt</strong> bên dưới để bạn bấm <strong>Chấp nhận</strong> hoặc <strong>Chặn</strong>.</div>
+            </div>
+            <label class="toggle-switch">
+              <input id="dev-require-approval" type="checkbox">
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <p class="field-hint mt-8">Lưu ý khi chạy Docker (ZimaOS): Nếu tất cả thiết bị đều hiện chung IP cầu nối như <code>172.17.0.1</code>, hãy đổi chế độ mạng (Network) của container sang <strong>Host</strong> trong cài đặt ứng dụng trên ZimaOS để thấy đúng IP thật <code>192.168.x.x</code> của từng loa.</p>
+        </div>
+
+        <!-- Pending Approval Queue -->
+        <div id="dev-pending-card" class="card dev-pending-card hidden">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Yêu cầu kết nối chờ duyệt</h2>
+              <p class="card-desc">Các IP dưới đây vừa cố kết nối tới máy chủ nhạc và đang chờ bạn chấp nhận.</p>
+            </div>
+          </div>
+          <div id="dev-pending-list" class="dev-list"></div>
         </div>
 
         <!-- Card 1: Device Keys -->
@@ -832,6 +859,12 @@
                 <input id="set-github-repo" type="text" class="input mono" placeholder="owner/repo">
                 <p class="field-hint">Dùng để kiểm tra bản cập nhật mới trong mục Cập nhật.</p>
               </div>
+            </div>
+
+            <div class="field mt-12">
+              <label for="set-lan-url">Địa chỉ LAN máy chủ (tùy chọn)</label>
+              <input id="set-lan-url" type="url" class="input mono" placeholder="Ví dụ: http://192.168.1.50:8765 (để trống = tự nhận diện)">
+              <p class="field-hint">Hữu ích khi chạy Docker bridge hoặc truy cập trang quản trị qua tên miền nhưng muốn giữ cố định link LAN để copy cho loa.</p>
             </div>
 
             <button type="submit" class="btn btn--primary mt-12">Lưu cấu hình</button>

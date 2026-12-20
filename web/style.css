@@ -1954,6 +1954,21 @@ code {
   opacity: 0.78;
 }
 
+.dev-item--pending {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.dev-pending-card {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.badge--warning {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
 .dev-item-head {
   display: flex;
   justify-content: space-between;

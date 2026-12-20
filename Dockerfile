@@ -15,7 +15,7 @@ COPY worker/ ./worker/
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG APP_VERSION=1.0.3
+ARG APP_VERSION=1.0.4
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath \
@@ -28,7 +28,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 FROM debian:bookworm-slim
 
 ARG TARGETARCH
-ARG APP_VERSION=1.0.3
+ARG APP_VERSION=1.0.4
 
 LABEL org.opencontainers.image.title="TechshareVN - Music Server for AI" \
       org.opencontainers.image.description="Self-hosted music & YouTube streaming server for Phicomm R1 / Xiaozhi AI speakers" \
