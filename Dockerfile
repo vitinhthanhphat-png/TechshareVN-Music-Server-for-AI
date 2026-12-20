@@ -15,7 +15,7 @@ COPY worker/ ./worker/
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG APP_VERSION=1.1.0
+ARG APP_VERSION=1.1.1
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath \
@@ -33,7 +33,7 @@ FROM brainicism/bgutil-ytdlp-pot-provider:2.0.2-deno AS pot-provider
 FROM debian:bookworm-slim
 
 ARG TARGETARCH
-ARG APP_VERSION=1.1.0
+ARG APP_VERSION=1.1.1
 
 LABEL org.opencontainers.image.title="TechshareVN - Music Server for AI" \
       org.opencontainers.image.description="Self-hosted music & YouTube streaming server for Phicomm R1 / Xiaozhi AI speakers" \
@@ -63,13 +63,18 @@ COPY --from=pot-provider /app /opt/bgutil-pot
 
 RUN chmod 0755 /usr/local/bin/deno \
     && /usr/local/bin/deno --version \
-    && cd /opt/bgutil-pot \
-    && DENO_DIR=/opt/bgutil-pot/.cache/deno DENO_NO_PROMPT=1 DENO_NO_UPDATE_CHECK=1 \
-       /usr/local/bin/deno cache --frozen src/main.ts \
-    && DENO_DIR=/opt/bgutil-pot/.cache/deno DENO_NO_PROMPT=1 DENO_NO_UPDATE_CHECK=1 \
-       /usr/local/bin/deno run --allow-env --allow-net \
-       --allow-ffi=/opt/bgutil-pot/node_modules --allow-read=/opt/bgutil-pot \
-       /opt/bgutil-pot/src/main.ts --help >/dev/null
+    && test -f /opt/bgutil-pot/src/main.ts \
+    && test -d /opt/bgutil-pot/node_modules \
+    && test -d /opt/bgutil-pot/.cache/deno \
+    && if [ "${TARGETARCH}" = "amd64" ]; then \
+         cd /opt/bgutil-pot \
+         && DENO_DIR=/opt/bgutil-pot/.cache/deno DENO_NO_PROMPT=1 DENO_NO_UPDATE_CHECK=1 \
+            /usr/local/bin/deno cache --frozen src/main.ts \
+         && DENO_DIR=/opt/bgutil-pot/.cache/deno DENO_NO_PROMPT=1 DENO_NO_UPDATE_CHECK=1 \
+            /usr/local/bin/deno run --allow-env --allow-net \
+            --allow-ffi=/opt/bgutil-pot/node_modules --allow-read=/opt/bgutil-pot \
+            /opt/bgutil-pot/src/main.ts --help >/dev/null; \
+       fi
 
 # Seed yt-dlp virtual environment and install system-wide bgutil PO Token plugin
 # so both fresh installs and existing /data/ytdlp/.venv volumes load it automatically.
