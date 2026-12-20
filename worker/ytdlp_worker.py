@@ -105,6 +105,8 @@ def _base_opts():
     }
     if JS_RUNTIME and JS_RUNTIME_PATH:
         opts["js_runtimes"] = {JS_RUNTIME: {"path": JS_RUNTIME_PATH}}
+        if JS_RUNTIME == "deno":
+            opts["remote_components"] = ["ejs:github"]
     return opts
 
 
@@ -293,7 +295,11 @@ def _handle_resolve_audio(req):
         page = f"https://www.youtube.com/watch?v={vid}"
 
     opts = _base_opts()
-    opts["format"] = "bestaudio[acodec=opus]/bestaudio/best"
+    opts["format"] = (
+        "bestaudio[protocol^=http][protocol!=http_dash_segments][acodec=opus]/"
+        "bestaudio[protocol^=http][protocol!=http_dash_segments]/"
+        "bestaudio[acodec=opus]/bestaudio/best"
+    )
     tmp_cookie, has_cookie = _snapshot_cookiefile()
     if has_cookie:
         opts["cookiefile"] = tmp_cookie
@@ -319,6 +325,8 @@ def _handle_resolve_audio(req):
         "url": stream_url,
         "title": (info or {}).get("title") or page,
         "http_headers": _extract_headers(info),
+        "protocol": str((info or {}).get("protocol") or ""),
+        "ext": str((info or {}).get("ext") or ""),
     }
 
 
@@ -332,10 +340,13 @@ def _handle_resolve_video(req):
 
     page = f"https://www.youtube.com/watch?v={vid}"
     progressive_fmt = (
+        f"best[protocol^=http][protocol!=http_dash_segments][ext=mp4][height<={q}][acodec!=none][vcodec!=none]/"
         f"best[ext=mp4][height<={q}][acodec!=none][vcodec!=none]/"
         f"18/best[height<={q}][acodec!=none][vcodec!=none]"
     )
     mux_fmt = (
+        f"bestvideo[protocol^=http][protocol!=http_dash_segments][height<={q}][vcodec^=avc1]+bestaudio[protocol^=http][protocol!=http_dash_segments][ext=m4a]/"
+        f"bestvideo[protocol^=http][protocol!=http_dash_segments][height<={q}]+bestaudio[protocol^=http][protocol!=http_dash_segments]/"
         f"bestvideo[height<={q}][vcodec^=avc1]+bestaudio[ext=m4a]/"
         f"bestvideo[height<={q}]+bestaudio/best[height<={q}]"
     )

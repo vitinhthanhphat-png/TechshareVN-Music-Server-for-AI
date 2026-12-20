@@ -51,6 +51,8 @@ type AudioResult struct {
 	URL         string            `json:"url"`
 	Title       string            `json:"title"`
 	HTTPHeaders map[string]string `json:"http_headers"`
+	Protocol    string            `json:"protocol,omitempty"`
+	Ext         string            `json:"ext,omitempty"`
 }
 
 // VideoResult contains a resolved video stream (progressive or muxed audio+video).
@@ -265,6 +267,11 @@ func (m *Manager) PythonBin() string {
 	m.procMu.Lock()
 	defer m.procMu.Unlock()
 	return m.pythonBin
+}
+
+// CookiesPath returns the configured cookies.txt path.
+func (m *Manager) CookiesPath() string {
+	return m.cookiesPath
 }
 
 // Ping checks worker liveness and refreshes version metadata.

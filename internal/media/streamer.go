@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -141,6 +142,7 @@ func (s *Streamer) StreamAudio(w http.ResponseWriter, r *http.Request, vid, rawU
 	var stdout io.ReadCloser
 	var first []byte
 	var title string
+	var lastStderr string
 
 	for attempt := 0; attempt < 2; attempt++ {
 		res, err := s.ytdlp.ResolveAudio(r.Context(), vid, rawURL)
@@ -152,11 +154,13 @@ func (s *Streamer) StreamAudio(w http.ResponseWriter, r *http.Request, vid, rawU
 		}
 		title = res.Title
 
-		args := []string{"-hide_banner", "-loglevel", "error", "-protocol_whitelist", "http,https,tcp,tls,crypto"}
+		args := []string{"-hide_banner", "-loglevel", "error", "-protocol_whitelist", "http,https,tcp,tls,crypto,data,hls"}
 		args = append(args, netOpts(res.URL, res.HTTPHeaders)...)
 		args = append(args, "-i", res.URL, "-vn", "-ac", "1", "-ar", "24000", "-b:a", "64k", "-f", "mp3", "pipe:1")
 
+		stderrBuf := &limitedBuffer{max: 2048}
 		c := exec.CommandContext(r.Context(), s.ffmpegBin, args...)
+		c.Stderr = stderrBuf
 		pipe, pipeErr := c.StdoutPipe()
 		if pipeErr != nil {
 			return pipeErr
@@ -177,9 +181,29 @@ func (s *Streamer) StreamAudio(w http.ResponseWriter, r *http.Request, vid, rawU
 
 		_ = c.Process.Kill()
 		_ = c.Wait()
+		lastStderr = stderrBuf.Summary()
+		if lastStderr != "" {
+			s.log.Warn("ffmpeg audio attempt %d empty for %s (proto=%s): %s", attempt+1, title, res.Protocol, lastStderr)
+		} else {
+			s.log.Warn("ffmpeg audio attempt %d empty for %s (proto=%s)", attempt+1, title, res.Protocol)
+		}
 		if attempt == 0 {
 			s.ytdlp.Invalidate(cacheKey)
 			continue
+		}
+	}
+
+	if cmd == nil {
+		if vid != "" {
+			s.log.Info("falling back to yt-dlp pipe for audio %s", vid)
+			if err := s.streamAudioViaYtDlpPipe(w, r, vid, title); err == nil {
+				return nil
+			} else {
+				return fmt.Errorf("upstream audio stream returned no data (pipe fallback: %w)", err)
+			}
+		}
+		if lastStderr != "" {
+			return fmt.Errorf("upstream audio stream returned no data (%s)", lastStderr)
 		}
 		return errors.New("upstream audio stream returned no data")
 	}
@@ -363,6 +387,7 @@ func (s *Streamer) streamMuxedVideo(w http.ResponseWriter, r *http.Request, vid,
 	var stdout io.ReadCloser
 	var first []byte
 	title := res.Title
+	var lastStderr string
 
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := security.ValidateExternalURL(res.VideoURL); err != nil {
@@ -373,10 +398,10 @@ func (s *Streamer) streamMuxedVideo(w http.ResponseWriter, r *http.Request, vid,
 		}
 
 		args := []string{"-hide_banner", "-loglevel", "error"}
-		args = append(args, "-protocol_whitelist", "http,https,tcp,tls,crypto")
+		args = append(args, "-protocol_whitelist", "http,https,tcp,tls,crypto,data,hls")
 		args = append(args, netOpts(res.VideoURL, res.HTTPHeaders)...)
 		args = append(args, "-i", res.VideoURL)
-		args = append(args, "-protocol_whitelist", "http,https,tcp,tls,crypto")
+		args = append(args, "-protocol_whitelist", "http,https,tcp,tls,crypto,data,hls")
 		args = append(args, netOpts(res.AudioURL, res.HTTPHeaders)...)
 		args = append(args, "-i", res.AudioURL)
 		args = append(args,
@@ -386,7 +411,9 @@ func (s *Streamer) streamMuxedVideo(w http.ResponseWriter, r *http.Request, vid,
 			"-f", "mp4", "pipe:1",
 		)
 
+		stderrBuf := &limitedBuffer{max: 2048}
 		c := exec.CommandContext(r.Context(), s.ffmpegBin, args...)
+		c.Stderr = stderrBuf
 		pipe, pipeErr := c.StdoutPipe()
 		if pipeErr != nil {
 			return pipeErr
@@ -406,6 +433,12 @@ func (s *Streamer) streamMuxedVideo(w http.ResponseWriter, r *http.Request, vid,
 		}
 		_ = c.Process.Kill()
 		_ = c.Wait()
+		lastStderr = stderrBuf.Summary()
+		if lastStderr != "" {
+			s.log.Warn("ffmpeg mux attempt %d empty for %s: %s", attempt+1, title, lastStderr)
+		} else {
+			s.log.Warn("ffmpeg mux attempt %d empty for %s", attempt+1, title)
+		}
 		if attempt == 0 {
 			s.ytdlp.Invalidate(cacheKey)
 			refreshed, refErr := s.ytdlp.ResolveVideo(r.Context(), vid, quality)
@@ -415,7 +448,18 @@ func (s *Streamer) streamMuxedVideo(w http.ResponseWriter, r *http.Request, vid,
 				continue
 			}
 		}
-		return errors.New("upstream muxed video stream returned no data")
+	}
+
+	if cmd == nil {
+		s.log.Info("falling back to yt-dlp pipe for video %s (%sp)", vid, quality)
+		if err := s.streamVideoViaYtDlpPipe(w, r, vid, quality, title); err == nil {
+			return nil
+		} else {
+			if lastStderr != "" {
+				return fmt.Errorf("upstream muxed video stream returned no data (direct: %s; pipe: %w)", lastStderr, err)
+			}
+			return fmt.Errorf("upstream muxed video stream returned no data (pipe fallback: %w)", err)
+		}
 	}
 
 	defer func() {
@@ -491,6 +535,296 @@ func readAtLeastOneChunk(r io.Reader, buf []byte) (int, error) {
 	return r.Read(buf)
 }
 
+func (s *Streamer) streamAudioViaYtDlpPipe(w http.ResponseWriter, r *http.Request, vid, title string) error {
+	pyBin := s.ytdlp.PythonBin()
+	if pyBin == "" {
+		return errors.New("python binary not available")
+	}
+	cookieTmp, cleanupCookie := snapshotCookieTemp(s.ytdlp.CookiesPath())
+	defer cleanupCookie()
+
+	ytArgs := buildYtDlpPipeArgs("bestaudio[acodec=opus]/bestaudio/best", vid, cookieTmp)
+	ytErrBuf := &limitedBuffer{max: 2048}
+	ytCmd := exec.CommandContext(r.Context(), pyBin, ytArgs...)
+	ytCmd.Stderr = ytErrBuf
+	ytOut, err := ytCmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+
+	ffArgs := []string{"-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-vn", "-ac", "1", "-ar", "24000", "-b:a", "64k", "-f", "mp3", "pipe:1"}
+	ffErrBuf := &limitedBuffer{max: 2048}
+	ffCmd := exec.CommandContext(r.Context(), s.ffmpegBin, ffArgs...)
+	ffCmd.Stdin = ytOut
+	ffCmd.Stderr = ffErrBuf
+	ffOut, err := ffCmd.StdoutPipe()
+	if err != nil {
+		_ = ytOut.Close()
+		return err
+	}
+
+	if err := ytCmd.Start(); err != nil {
+		_ = ytOut.Close()
+		_ = ffOut.Close()
+		return err
+	}
+	if err := ffCmd.Start(); err != nil {
+		_ = ytCmd.Process.Kill()
+		_ = ytCmd.Wait()
+		_ = ffOut.Close()
+		return err
+	}
+	_ = ytOut.Close()
+
+	defer func() {
+		if ffCmd.Process != nil {
+			_ = ffCmd.Process.Kill()
+		}
+		if ytCmd.Process != nil {
+			_ = ytCmd.Process.Kill()
+		}
+		_ = ffCmd.Wait()
+		_ = ytCmd.Wait()
+	}()
+
+	peek := make([]byte, 4096)
+	n, _ := readAtLeastOneChunk(ffOut, peek)
+	if n == 0 {
+		ytMsg := ytErrBuf.Summary()
+		ffMsg := ffErrBuf.Summary()
+		if ytMsg != "" {
+			s.log.Warn("yt-dlp pipe audio stderr for %s: %s", vid, ytMsg)
+		}
+		if ffMsg != "" {
+			s.log.Warn("ffmpeg pipe audio stderr for %s: %s", vid, ffMsg)
+		}
+		if ytMsg != "" {
+			return errors.New(ytMsg)
+		}
+		if ffMsg != "" {
+			return errors.New(ffMsg)
+		}
+		return errors.New("pipe returned no data")
+	}
+
+	s.log.Info("stream audio (yt-dlp pipe): %s", title)
+	w.Header().Set("Content-Type", "audio/mpeg")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "close")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Headers", "*")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, _ := w.(http.Flusher)
+	if _, err := w.Write(peek[:n]); err != nil {
+		return nil
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	buf := make([]byte, 8192)
+	for {
+		rn, readErr := ffOut.Read(buf)
+		if rn > 0 {
+			if _, writeErr := w.Write(buf[:rn]); writeErr != nil {
+				return nil
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			return nil
+		}
+	}
+}
+
+func (s *Streamer) streamVideoViaYtDlpPipe(w http.ResponseWriter, r *http.Request, vid, quality, title string) error {
+	pyBin := s.ytdlp.PythonBin()
+	if pyBin == "" {
+		return errors.New("python binary not available")
+	}
+	cookieTmp, cleanupCookie := snapshotCookieTemp(s.ytdlp.CookiesPath())
+	defer cleanupCookie()
+
+	fmtSpec := fmt.Sprintf("best[ext=mp4][height<=%s][acodec!=none][vcodec!=none]/18/best[height<=%s]", quality, quality)
+	ytArgs := buildYtDlpPipeArgs(fmtSpec, vid, cookieTmp)
+	ytErrBuf := &limitedBuffer{max: 2048}
+	ytCmd := exec.CommandContext(r.Context(), pyBin, ytArgs...)
+	ytCmd.Stderr = ytErrBuf
+	ytOut, err := ytCmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+
+	ffArgs := []string{
+		"-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+		"-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
+		"-movflags", "frag_keyframe+empty_moov+default_base_moof",
+		"-f", "mp4", "pipe:1",
+	}
+	ffErrBuf := &limitedBuffer{max: 2048}
+	ffCmd := exec.CommandContext(r.Context(), s.ffmpegBin, ffArgs...)
+	ffCmd.Stdin = ytOut
+	ffCmd.Stderr = ffErrBuf
+	ffOut, err := ffCmd.StdoutPipe()
+	if err != nil {
+		_ = ytOut.Close()
+		return err
+	}
+
+	if err := ytCmd.Start(); err != nil {
+		_ = ytOut.Close()
+		_ = ffOut.Close()
+		return err
+	}
+	if err := ffCmd.Start(); err != nil {
+		_ = ytCmd.Process.Kill()
+		_ = ytCmd.Wait()
+		_ = ffOut.Close()
+		return err
+	}
+	_ = ytOut.Close()
+
+	defer func() {
+		if ffCmd.Process != nil {
+			_ = ffCmd.Process.Kill()
+		}
+		if ytCmd.Process != nil {
+			_ = ytCmd.Process.Kill()
+		}
+		_ = ffCmd.Wait()
+		_ = ytCmd.Wait()
+	}()
+
+	peek := make([]byte, 4096)
+	n, _ := readAtLeastOneChunk(ffOut, peek)
+	if n == 0 {
+		ytMsg := ytErrBuf.Summary()
+		ffMsg := ffErrBuf.Summary()
+		if ytMsg != "" {
+			s.log.Warn("yt-dlp pipe video stderr for %s: %s", vid, ytMsg)
+		}
+		if ffMsg != "" {
+			s.log.Warn("ffmpeg pipe video stderr for %s: %s", vid, ffMsg)
+		}
+		if ytMsg != "" {
+			return errors.New(ytMsg)
+		}
+		if ffMsg != "" {
+			return errors.New(ffMsg)
+		}
+		return errors.New("pipe returned no data")
+	}
+
+	s.log.Info("stream video (yt-dlp pipe %sp): %s", quality, title)
+	w.Header().Set("Content-Type", "video/mp4")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "close")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Headers", "*")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, _ := w.(http.Flusher)
+	if _, err := w.Write(peek[:n]); err != nil {
+		return nil
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	buf := make([]byte, 32*1024)
+	for {
+		rn, readErr := ffOut.Read(buf)
+		if rn > 0 {
+			if _, writeErr := w.Write(buf[:rn]); writeErr != nil {
+				return nil
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			return nil
+		}
+	}
+}
+
+func buildYtDlpPipeArgs(formatSpec, vid, cookieTmp string) []string {
+	args := []string{
+		"-m", "yt_dlp",
+		"--no-playlist",
+		"--quiet",
+		"--no-warnings",
+		"--no-progress",
+	}
+	if denoPath, err := exec.LookPath("deno"); err == nil && denoPath != "" {
+		args = append(args, "--js-runtimes", "deno:"+denoPath, "--remote-components", "ejs:github")
+	}
+	if cookieTmp != "" {
+		args = append(args, "--cookies", cookieTmp)
+	}
+	args = append(args, "-f", formatSpec, "-o", "-", "https://www.youtube.com/watch?v="+vid)
+	return args
+}
+
+func snapshotCookieTemp(cookiePath string) (string, func()) {
+	noop := func() {}
+	if cookiePath == "" {
+		return "", noop
+	}
+	data, err := os.ReadFile(cookiePath)
+	if err != nil || len(data) == 0 {
+		return "", noop
+	}
+	tmp, err := os.CreateTemp("", "tsvn_pipe_cookies_*.txt")
+	if err != nil {
+		return "", noop
+	}
+	_ = tmp.Chmod(0o600)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return "", noop
+	}
+	_ = tmp.Close()
+	name := tmp.Name()
+	return name, func() { _ = os.Remove(name) }
+}
+
+type limitedBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rem := b.max - len(b.buf)
+	if rem > 0 {
+		if len(p) > rem {
+			b.buf = append(b.buf, p[:rem]...)
+		} else {
+			b.buf = append(b.buf, p...)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) Summary() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s := strings.TrimSpace(string(b.buf))
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " | ")
+	if len(s) > 300 {
+		s = s[:300]
+	}
+	return s
+}
+
 func netOpts(src string, headers map[string]string) []string {
 	lower := strings.ToLower(src)
 	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
@@ -508,7 +842,11 @@ func netOpts(src string, headers map[string]string) []string {
 			ua = cv
 			continue
 		}
-		if strings.EqualFold(ck, "Accept-Encoding") || strings.EqualFold(ck, "Host") || strings.EqualFold(ck, "Content-Length") {
+		// Forward only stream-relevant auth/origin headers; skip browser navigation headers (Sec-Fetch-*, Accept*, etc.)
+		if !strings.EqualFold(ck, "Referer") &&
+			!strings.EqualFold(ck, "Origin") &&
+			!strings.EqualFold(ck, "Cookie") &&
+			!strings.EqualFold(ck, "Authorization") {
 			continue
 		}
 		hdrBuilder.WriteString(ck)
@@ -516,11 +854,14 @@ func netOpts(src string, headers map[string]string) []string {
 		hdrBuilder.WriteString(cv)
 		hdrBuilder.WriteString("\r\n")
 	}
-	opts := []string{
-		"-user_agent", ua,
-		"-reconnect", "1",
-		"-reconnect_streamed", "1",
-		"-reconnect_delay_max", "5",
+	opts := []string{"-user_agent", ua}
+	isHLS := strings.Contains(lower, ".m3u8") || strings.Contains(lower, "hls_playlist") || strings.Contains(lower, "manifest.googlevideo.com")
+	if !isHLS {
+		opts = append(opts,
+			"-reconnect", "1",
+			"-reconnect_streamed", "1",
+			"-reconnect_delay_max", "5",
+		)
 	}
 	if hdrBuilder.Len() > 0 {
 		opts = append(opts, "-headers", hdrBuilder.String())
