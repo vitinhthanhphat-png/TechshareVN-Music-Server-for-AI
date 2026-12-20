@@ -15,7 +15,7 @@ COPY worker/ ./worker/
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG APP_VERSION=1.0.4
+ARG APP_VERSION=1.0.5
 
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath \
@@ -28,7 +28,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 FROM debian:bookworm-slim
 
 ARG TARGETARCH
-ARG APP_VERSION=1.0.4
+ARG APP_VERSION=1.0.5
 
 LABEL org.opencontainers.image.title="TechshareVN - Music Server for AI" \
       org.opencontainers.image.description="Self-hosted music & YouTube streaming server for Phicomm R1 / Xiaozhi AI speakers" \
@@ -39,6 +39,7 @@ LABEL org.opencontainers.image.title="TechshareVN - Music Server for AI" \
 ENV DEBIAN_FRONTEND=noninteractive \
     DATA_DIR=/data \
     MUSIC_DIR=/data/music \
+    DENO_DIR=/data/runtime/deno \
     TZ=Asia/Ho_Chi_Minh
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

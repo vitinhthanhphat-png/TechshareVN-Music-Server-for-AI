@@ -143,6 +143,8 @@ func (s *Streamer) StreamAudio(w http.ResponseWriter, r *http.Request, vid, rawU
 	var stdout io.ReadCloser
 	var first []byte
 	var title string
+	var resFormatID string
+	var resProtocol string
 	var lastStderr string
 
 	for attempt := 0; attempt < 2; attempt++ {
@@ -154,9 +156,11 @@ func (s *Streamer) StreamAudio(w http.ResponseWriter, r *http.Request, vid, rawU
 			return fmt.Errorf("blocked resolved stream URL: %w", err)
 		}
 		title = res.Title
+		resFormatID = res.FormatID
+		resProtocol = res.Protocol
 
 		args := []string{"-hide_banner", "-loglevel", "error", "-protocol_whitelist", "http,https,tcp,tls,crypto,data,hls"}
-		args = append(args, netOpts(res.URL, res.HTTPHeaders)...)
+		args = append(args, netOpts(res.URL, res.Protocol, res.HTTPHeaders)...)
 		args = append(args, "-i", res.URL, "-vn", "-ac", "1", "-ar", "24000", "-b:a", "64k", "-f", "mp3", "pipe:1")
 
 		stderrBuf := &limitedBuffer{max: 4096}
@@ -182,11 +186,14 @@ func (s *Streamer) StreamAudio(w http.ResponseWriter, r *http.Request, vid, rawU
 
 		_ = c.Process.Kill()
 		_ = c.Wait()
+		if r.Context().Err() != nil {
+			return r.Context().Err()
+		}
 		lastStderr = stderrBuf.Summary()
 		if lastStderr != "" {
-			s.log.Warn("ffmpeg audio attempt %d empty for %s (proto=%s): %s", attempt+1, title, res.Protocol, lastStderr)
+			s.log.Warn("ffmpeg audio attempt %d empty for %s (fmt=%s, proto=%s): %s", attempt+1, title, resFormatID, resProtocol, lastStderr)
 		} else {
-			s.log.Warn("ffmpeg audio attempt %d empty for %s (proto=%s)", attempt+1, title, res.Protocol)
+			s.log.Warn("ffmpeg audio attempt %d empty for %s (fmt=%s, proto=%s)", attempt+1, title, resFormatID, resProtocol)
 		}
 		if attempt == 0 {
 			s.ytdlp.Invalidate(cacheKey)
@@ -218,7 +225,7 @@ func (s *Streamer) StreamAudio(w http.ResponseWriter, r *http.Request, vid, rawU
 		}
 	}()
 
-	s.log.Info("stream audio: %s", title)
+	s.log.Info("stream audio (fmt=%s, proto=%s): %s", resFormatID, resProtocol, title)
 
 	w.Header().Set("Content-Type", "audio/mpeg")
 	w.Header().Set("Cache-Control", "no-store")
@@ -277,6 +284,9 @@ func (s *Streamer) StreamVideo(w http.ResponseWriter, r *http.Request, vid, qual
 		return err
 	}
 
+	if res.Mode == "hls" || (res.URL != "" && isHLSStream(res.URL, res.Protocol)) {
+		return s.streamHLSVideo(w, r, vid, quality, cacheKey, res)
+	}
 	if res.Mode == "progressive" && res.URL != "" {
 		return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, res)
 	}
@@ -289,7 +299,143 @@ func (s *Streamer) StreamVideo(w http.ResponseWriter, r *http.Request, vid, qual
 	return errors.New("no playable video stream resolved")
 }
 
+func (s *Streamer) streamHLSVideo(w http.ResponseWriter, r *http.Request, vid, quality, cacheKey string, res ytdlp.VideoResult) error {
+	if s.ffmpegBin == "" {
+		return errors.New("ffmpeg not available")
+	}
+	var cmd *exec.Cmd
+	var stdout io.ReadCloser
+	var first []byte
+	title := res.Title
+	var lastStderr string
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := security.ValidateExternalURL(res.URL); err != nil {
+			return fmt.Errorf("blocked video stream URL: %w", err)
+		}
+
+		args := []string{"-hide_banner", "-loglevel", "error", "-protocol_whitelist", "http,https,tcp,tls,crypto,data,hls"}
+		args = append(args, netOpts(res.URL, res.Protocol, res.HTTPHeaders)...)
+		args = append(args,
+			"-i", res.URL,
+			"-c:v", "copy",
+			"-c:a", "aac", "-b:a", "128k",
+			"-movflags", "frag_keyframe+empty_moov+default_base_moof",
+			"-f", "mp4", "pipe:1",
+		)
+
+		stderrBuf := &limitedBuffer{max: 4096}
+		c := exec.CommandContext(r.Context(), s.ffmpegBin, args...)
+		c.Stderr = stderrBuf
+		pipe, pipeErr := c.StdoutPipe()
+		if pipeErr != nil {
+			return pipeErr
+		}
+		if startErr := c.Start(); startErr != nil {
+			_ = pipe.Close()
+			return startErr
+		}
+
+		peek := make([]byte, 4096)
+		n, _ := readAtLeastOneChunk(pipe, peek)
+		if n > 0 {
+			cmd = c
+			stdout = pipe
+			first = peek[:n]
+			break
+		}
+		_ = c.Process.Kill()
+		_ = c.Wait()
+		if r.Context().Err() != nil {
+			return r.Context().Err()
+		}
+		lastStderr = stderrBuf.Summary()
+		if lastStderr != "" {
+			s.log.Warn("ffmpeg hls attempt %d empty for %s (fmt=%s, proto=%s): %s", attempt+1, title, res.FormatID, res.Protocol, lastStderr)
+		} else {
+			s.log.Warn("ffmpeg hls attempt %d empty for %s (fmt=%s, proto=%s)", attempt+1, title, res.FormatID, res.Protocol)
+		}
+		if attempt == 0 {
+			s.ytdlp.Invalidate(cacheKey)
+			refreshed, refErr := s.ytdlp.ResolveVideoWithFallback(r.Context(), vid, quality, true)
+			if refErr == nil {
+				if refreshed.Mode == "hls" || (refreshed.URL != "" && isHLSStream(refreshed.URL, refreshed.Protocol)) {
+					res = refreshed
+					title = refreshed.Title
+					continue
+				}
+				if refreshed.Mode == "progressive" && refreshed.URL != "" {
+					return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, refreshed)
+				}
+				if refreshed.Mode == "mux" && refreshed.VideoURL != "" && refreshed.AudioURL != "" {
+					return s.streamMuxedVideo(w, r, vid, quality, cacheKey, refreshed)
+				}
+				if refreshed.URL != "" {
+					return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, refreshed)
+				}
+			}
+		}
+	}
+
+	if cmd == nil {
+		s.log.Info("falling back to yt-dlp pipe for video %s (%sp)", vid, quality)
+		if err := s.streamVideoViaYtDlpPipe(w, r, vid, quality, title); err == nil {
+			return nil
+		} else {
+			if lastStderr != "" {
+				return fmt.Errorf("upstream hls video stream returned no data (direct: %s; pipe: %w)", lastStderr, err)
+			}
+			return fmt.Errorf("upstream hls video stream returned no data (pipe fallback: %w)", err)
+		}
+	}
+
+	defer func() {
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		if cmd != nil {
+			_ = cmd.Wait()
+		}
+	}()
+
+	s.log.Info("stream video (hls %sp, fmt=%s): %s", quality, res.FormatID, title)
+
+	w.Header().Set("Content-Type", "video/mp4")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "close")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Headers", "*")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, _ := w.(http.Flusher)
+	if _, err := w.Write(first); err != nil {
+		return nil
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := stdout.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return nil
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			return nil
+		}
+	}
+}
+
 func (s *Streamer) streamProgressiveVideo(w http.ResponseWriter, r *http.Request, vid, quality, cacheKey string, res ytdlp.VideoResult) error {
+	if isHLSStream(res.URL, res.Protocol) {
+		return s.streamHLSVideo(w, r, vid, quality, cacheKey, res)
+	}
 	var resp *http.Response
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := security.ValidateExternalURL(res.URL); err != nil {
@@ -311,10 +457,18 @@ func (s *Streamer) streamProgressiveVideo(w http.ResponseWriter, r *http.Request
 		if doErr != nil {
 			if attempt == 0 {
 				s.ytdlp.Invalidate(cacheKey)
-				refreshed, refErr := s.ytdlp.ResolveVideo(r.Context(), vid, quality)
-				if refErr == nil && refreshed.URL != "" {
-					res = refreshed
-					continue
+				refreshed, refErr := s.ytdlp.ResolveVideoWithFallback(r.Context(), vid, quality, true)
+				if refErr == nil {
+					if refreshed.Mode == "hls" || (refreshed.URL != "" && isHLSStream(refreshed.URL, refreshed.Protocol)) {
+						return s.streamHLSVideo(w, r, vid, quality, cacheKey, refreshed)
+					}
+					if refreshed.Mode == "mux" && refreshed.VideoURL != "" && refreshed.AudioURL != "" {
+						return s.streamMuxedVideo(w, r, vid, quality, cacheKey, refreshed)
+					}
+					if refreshed.URL != "" {
+						res = refreshed
+						continue
+					}
 				}
 			}
 			return doErr
@@ -322,8 +476,11 @@ func (s *Streamer) streamProgressiveVideo(w http.ResponseWriter, r *http.Request
 		if (upstream.StatusCode == http.StatusForbidden || upstream.StatusCode == http.StatusGone) && attempt == 0 {
 			_ = upstream.Body.Close()
 			s.ytdlp.Invalidate(cacheKey)
-			refreshed, refErr := s.ytdlp.ResolveVideo(r.Context(), vid, quality)
+			refreshed, refErr := s.ytdlp.ResolveVideoWithFallback(r.Context(), vid, quality, true)
 			if refErr == nil {
+				if refreshed.Mode == "hls" || (refreshed.URL != "" && isHLSStream(refreshed.URL, refreshed.Protocol)) {
+					return s.streamHLSVideo(w, r, vid, quality, cacheKey, refreshed)
+				}
 				if refreshed.Mode == "mux" && refreshed.VideoURL != "" && refreshed.AudioURL != "" {
 					return s.streamMuxedVideo(w, r, vid, quality, cacheKey, refreshed)
 				}
@@ -400,10 +557,10 @@ func (s *Streamer) streamMuxedVideo(w http.ResponseWriter, r *http.Request, vid,
 
 		args := []string{"-hide_banner", "-loglevel", "error"}
 		args = append(args, "-protocol_whitelist", "http,https,tcp,tls,crypto,data,hls")
-		args = append(args, netOpts(res.VideoURL, res.HTTPHeaders)...)
+		args = append(args, netOpts(res.VideoURL, res.Protocol, res.HTTPHeaders)...)
 		args = append(args, "-i", res.VideoURL)
 		args = append(args, "-protocol_whitelist", "http,https,tcp,tls,crypto,data,hls")
-		args = append(args, netOpts(res.AudioURL, res.HTTPHeaders)...)
+		args = append(args, netOpts(res.AudioURL, res.Protocol, res.HTTPHeaders)...)
 		args = append(args, "-i", res.AudioURL)
 		args = append(args,
 			"-c:v", "copy",
@@ -434,16 +591,22 @@ func (s *Streamer) streamMuxedVideo(w http.ResponseWriter, r *http.Request, vid,
 		}
 		_ = c.Process.Kill()
 		_ = c.Wait()
+		if r.Context().Err() != nil {
+			return r.Context().Err()
+		}
 		lastStderr = stderrBuf.Summary()
 		if lastStderr != "" {
-			s.log.Warn("ffmpeg mux attempt %d empty for %s: %s", attempt+1, title, lastStderr)
+			s.log.Warn("ffmpeg mux attempt %d empty for %s (fmt=%s, proto=%s): %s", attempt+1, title, res.FormatID, res.Protocol, lastStderr)
 		} else {
-			s.log.Warn("ffmpeg mux attempt %d empty for %s", attempt+1, title)
+			s.log.Warn("ffmpeg mux attempt %d empty for %s (fmt=%s, proto=%s)", attempt+1, title, res.FormatID, res.Protocol)
 		}
 		if attempt == 0 {
 			s.ytdlp.Invalidate(cacheKey)
 			refreshed, refErr := s.ytdlp.ResolveVideoWithFallback(r.Context(), vid, quality, true)
 			if refErr == nil {
+				if refreshed.Mode == "hls" || (refreshed.URL != "" && isHLSStream(refreshed.URL, refreshed.Protocol)) {
+					return s.streamHLSVideo(w, r, vid, quality, cacheKey, refreshed)
+				}
 				if refreshed.Mode == "progressive" && refreshed.URL != "" {
 					return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, refreshed)
 				}
@@ -549,7 +712,7 @@ func (s *Streamer) streamAudioViaYtDlpPipe(w http.ResponseWriter, r *http.Reques
 	cookieTmp, cleanupCookie := snapshotCookieTemp(s.ytdlp.CookiesPath())
 	defer cleanupCookie()
 
-	ytArgs := buildYtDlpPipeArgs("bestaudio[ext=m4a]/bestaudio[acodec=opus]/18/bestaudio/best", vid, cookieTmp)
+	ytArgs := buildYtDlpPipeArgs("bestaudio[protocol^=m3u8]/best[protocol^=m3u8][acodec!=none]/bestaudio[ext=m4a]/bestaudio[acodec=opus]/18/bestaudio/best", vid, cookieTmp)
 	ytErrBuf := &limitedBuffer{max: 4096}
 	ytCmd := exec.CommandContext(r.Context(), pyBin, ytArgs...)
 	ytCmd.Stderr = ytErrBuf
@@ -628,6 +791,9 @@ func (s *Streamer) streamAudioViaYtDlpPipe(w http.ResponseWriter, r *http.Reques
 		if ffMsg != "" {
 			s.log.Warn("ffmpeg pipe audio stderr for %s: %s", vid, ffMsg)
 		}
+		if r.Context().Err() != nil && ytMsg == "" && ffMsg == "" {
+			return r.Context().Err()
+		}
 		if ytMsg != "" && ffMsg != "" {
 			return fmt.Errorf("yt-dlp: %s | ffmpeg: %s", ytMsg, ffMsg)
 		}
@@ -681,7 +847,7 @@ func (s *Streamer) streamVideoViaYtDlpPipe(w http.ResponseWriter, r *http.Reques
 	cookieTmp, cleanupCookie := snapshotCookieTemp(s.ytdlp.CookiesPath())
 	defer cleanupCookie()
 
-	fmtSpec := fmt.Sprintf("18/best[ext=mp4][height<=%s][acodec!=none][vcodec!=none]/best[height<=%s]", quality, quality)
+	fmtSpec := fmt.Sprintf("best[protocol^=m3u8][height<=%s][acodec!=none][vcodec!=none]/18/best[ext=mp4][height<=%s][acodec!=none][vcodec!=none]/best[height<=%s]", quality, quality, quality)
 	ytArgs := buildYtDlpPipeArgs(fmtSpec, vid, cookieTmp)
 	ytErrBuf := &limitedBuffer{max: 4096}
 	ytCmd := exec.CommandContext(r.Context(), pyBin, ytArgs...)
@@ -765,6 +931,9 @@ func (s *Streamer) streamVideoViaYtDlpPipe(w http.ResponseWriter, r *http.Reques
 		if ffMsg != "" {
 			s.log.Warn("ffmpeg pipe video stderr for %s: %s", vid, ffMsg)
 		}
+		if r.Context().Err() != nil && ytMsg == "" && ffMsg == "" {
+			return r.Context().Err()
+		}
 		if ytMsg != "" && ffMsg != "" {
 			return fmt.Errorf("yt-dlp: %s | ffmpeg: %s", ytMsg, ffMsg)
 		}
@@ -814,9 +983,9 @@ func buildYtDlpPipeArgs(formatSpec, vid, cookieTmp string) []string {
 	args := []string{
 		"-m", "yt_dlp",
 		"--no-playlist",
-		"--quiet",
 		"--no-progress",
-		"--extractor-args", "youtube:player_client=android_vr,tv,ios,mweb,web",
+		"--color", "no_color",
+		"--extractor-args", "youtube:player_client=web_safari,web,tv,mweb",
 	}
 	if denoPath, err := exec.LookPath("deno"); err == nil && denoPath != "" {
 		args = append(args, "--js-runtimes", "deno:"+denoPath, "--remote-components", "ejs:github")
@@ -900,7 +1069,16 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func netOpts(src string, headers map[string]string) []string {
+func isHLSStream(src, proto string) bool {
+	lp := strings.ToLower(proto)
+	lu := strings.ToLower(src)
+	return strings.Contains(lp, "m3u8") ||
+		strings.Contains(lu, ".m3u8") ||
+		strings.Contains(lu, "hls_playlist") ||
+		strings.Contains(lu, "manifest.googlevideo.com")
+}
+
+func netOpts(src, proto string, headers map[string]string) []string {
 	lower := strings.ToLower(src)
 	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
 		return nil
@@ -930,8 +1108,9 @@ func netOpts(src string, headers map[string]string) []string {
 		hdrBuilder.WriteString("\r\n")
 	}
 	opts := []string{"-user_agent", ua}
-	isHLS := strings.Contains(lower, ".m3u8") || strings.Contains(lower, "hls_playlist") || strings.Contains(lower, "manifest.googlevideo.com")
-	if !isHLS {
+	if isHLSStream(src, proto) {
+		opts = append(opts, "-allowed_extensions", "ALL")
+	} else {
 		opts = append(opts,
 			"-reconnect", "1",
 			"-reconnect_streamed", "1",

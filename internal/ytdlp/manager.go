@@ -53,9 +53,10 @@ type AudioResult struct {
 	HTTPHeaders map[string]string `json:"http_headers"`
 	Protocol    string            `json:"protocol,omitempty"`
 	Ext         string            `json:"ext,omitempty"`
+	FormatID    string            `json:"format_id,omitempty"`
 }
 
-// VideoResult contains a resolved video stream (progressive or muxed audio+video).
+// VideoResult contains a resolved video stream (progressive, hls, or muxed audio+video).
 type VideoResult struct {
 	Mode        string            `json:"mode"`
 	URL         string            `json:"url,omitempty"`
@@ -63,6 +64,8 @@ type VideoResult struct {
 	AudioURL    string            `json:"audio_url,omitempty"`
 	Title       string            `json:"title"`
 	HTTPHeaders map[string]string `json:"http_headers"`
+	Protocol    string            `json:"protocol,omitempty"`
+	FormatID    string            `json:"format_id,omitempty"`
 }
 
 // CookieTestResult describes the outcome of testing cookies.txt against YouTube.

@@ -105,14 +105,31 @@ def _parse_cookies_path():
 COOKIES_PATH = _parse_cookies_path()
 
 
+class _YdlLogger:
+    def debug(self, msg):
+        pass
+
+    def warning(self, msg):
+        text = str(msg or "").strip()
+        if text:
+            sys.stderr.write(f"WARNING: {text[:300]}\n")
+            sys.stderr.flush()
+
+    def error(self, msg):
+        text = str(msg or "").strip()
+        if text:
+            sys.stderr.write(f"ERROR: {text[:300]}\n")
+            sys.stderr.flush()
+
+
 def _base_opts():
     opts = {
         "quiet": True,
-        "no_warnings": True,
         "skip_download": True,
         "noplaylist": True,
         "noprogress": True,
         "color": "no_color",
+        "logger": _YdlLogger(),
     }
     if JS_RUNTIME and JS_RUNTIME_PATH:
         opts["js_runtimes"] = {JS_RUNTIME: {"path": JS_RUNTIME_PATH}}
@@ -307,20 +324,50 @@ def _handle_resolve_audio(req):
 
     fallback_client = bool(req.get("fallback_client"))
     opts = _base_opts()
-    if fallback_client and vid:
-        opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "tv", "ios", "mweb"]}}
-        opts["format"] = (
-            "bestaudio[protocol^=http][protocol!=http_dash_segments][ext=m4a]/"
-            "bestaudio[protocol^=http][protocol!=http_dash_segments]/"
-            "18/bestaudio/best"
-        )
+    tmp_cookie, has_cookie = _snapshot_cookiefile()
+    if vid:
+        if not fallback_client:
+            if not has_cookie:
+                opts["extractor_args"] = {"youtube": {"player_client": ["web_safari", "web", "tv"]}}
+                opts["format"] = (
+                    "bestaudio[protocol^=m3u8]/"
+                    "best[protocol^=m3u8][acodec!=none]/"
+                    "bestaudio[protocol^=http][protocol!=http_dash_segments][acodec=opus]/"
+                    "bestaudio[protocol^=http][protocol!=http_dash_segments]/"
+                    "bestaudio/best"
+                )
+            else:
+                opts["extractor_args"] = {"youtube": {"player_client": ["web_safari", "web", "tv", "mweb"]}}
+                opts["format"] = (
+                    "bestaudio[protocol^=http][protocol!=http_dash_segments][acodec=opus]/"
+                    "bestaudio[protocol^=http][protocol!=http_dash_segments]/"
+                    "bestaudio[protocol^=m3u8]/"
+                    "best[protocol^=m3u8][acodec!=none]/"
+                    "bestaudio/best"
+                )
+        else:
+            if not has_cookie:
+                opts["extractor_args"] = {"youtube": {"player_client": ["tv", "web", "mweb", "android_vr"]}}
+                opts["format"] = (
+                    "bestaudio[protocol^=m3u8]/"
+                    "best[protocol^=m3u8][acodec!=none]/"
+                    "bestaudio[protocol^=http][protocol!=http_dash_segments][ext=m4a]/"
+                    "bestaudio[protocol^=http][protocol!=http_dash_segments]/"
+                    "18/bestaudio/best"
+                )
+            else:
+                opts["extractor_args"] = {"youtube": {"player_client": ["web_safari", "tv", "mweb"]}}
+                opts["format"] = (
+                    "bestaudio[protocol^=m3u8]/"
+                    "best[protocol^=m3u8][acodec!=none]/"
+                    "18/bestaudio/best"
+                )
     else:
         opts["format"] = (
             "bestaudio[protocol^=http][protocol!=http_dash_segments][acodec=opus]/"
             "bestaudio[protocol^=http][protocol!=http_dash_segments]/"
             "bestaudio[acodec=opus]/bestaudio/best"
         )
-    tmp_cookie, has_cookie = _snapshot_cookiefile()
     if has_cookie:
         opts["cookiefile"] = tmp_cookie
     try:
@@ -347,6 +394,7 @@ def _handle_resolve_audio(req):
         "http_headers": _extract_headers(info),
         "protocol": str((info or {}).get("protocol") or ""),
         "ext": str((info or {}).get("ext") or ""),
+        "format_id": str((info or {}).get("format_id") or ""),
     }
 
 
@@ -360,6 +408,7 @@ def _handle_resolve_video(req):
 
     fallback_client = bool(req.get("fallback_client"))
     page = f"https://www.youtube.com/watch?v={vid}"
+    hls_fmt = f"best[protocol^=m3u8][height<={q}][acodec!=none][vcodec!=none]/best[protocol^=m3u8][height<={q}]"
     progressive_fmt = (
         f"18/best[ext=mp4][height<={q}][acodec!=none][vcodec!=none]/best[height<={q}]"
         if fallback_client
@@ -379,11 +428,32 @@ def _handle_resolve_video(req):
     tmp_cookie, has_cookie = _snapshot_cookiefile()
     try:
         info = None
-        if q == "360" or fallback_client:
+        if (not has_cookie) or fallback_client:
+            opts = _base_opts()
+            opts["format"] = hls_fmt
+            opts["extractor_args"] = {
+                "youtube": {
+                    "player_client": ["web_safari", "tv", "web", "mweb"] if fallback_client else ["web_safari"]
+                }
+            }
+            if has_cookie:
+                opts["cookiefile"] = tmp_cookie
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    cand = ydl.extract_info(page, download=False)
+                if cand and cand.get("url") and not cand.get("requested_formats"):
+                    info = cand
+            except Exception:
+                info = None
+
+        if info is None and (q == "360" or fallback_client):
             opts = _base_opts()
             opts["format"] = progressive_fmt
-            if fallback_client:
-                opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "tv", "ios", "mweb"]}}
+            opts["extractor_args"] = {
+                "youtube": {
+                    "player_client": ["tv", "web", "mweb", "android_vr"] if fallback_client else ["web_safari", "web", "tv"]
+                }
+            }
             if has_cookie:
                 opts["cookiefile"] = tmp_cookie
             try:
@@ -397,8 +467,11 @@ def _handle_resolve_video(req):
         if info is None:
             opts = _base_opts()
             opts["format"] = mux_fmt
-            if fallback_client:
-                opts["extractor_args"] = {"youtube": {"player_client": ["android_vr", "tv", "ios", "mweb"]}}
+            opts["extractor_args"] = {
+                "youtube": {
+                    "player_client": ["tv", "web", "mweb", "android_vr"] if fallback_client else ["web_safari", "web", "tv"]
+                }
+            }
             if has_cookie:
                 opts["cookiefile"] = tmp_cookie
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -424,23 +497,37 @@ def _handle_resolve_video(req):
                 "audio_url": audio_url,
                 "title": title,
                 "http_headers": headers,
+                "protocol": str(video_fmt.get("protocol") or ""),
+                "format_id": f"{video_fmt.get('format_id') or ''}+{audio_fmt.get('format_id') or ''}",
             }
 
     stream_url = info.get("url") or ""
     if not stream_url:
         raise ValueError("no playable video stream URL returned")
+    proto = str(info.get("protocol") or "")
+    fmt_id = str(info.get("format_id") or "")
+    lower_url = stream_url.lower()
+    is_hls = (
+        ("m3u8" in proto.lower())
+        or (".m3u8" in lower_url)
+        or ("hls_playlist" in lower_url)
+        or ("manifest.googlevideo.com" in lower_url)
+    )
     return {
-        "mode": "progressive",
+        "mode": "hls" if is_hls else "progressive",
         "url": stream_url,
         "title": title,
         "http_headers": _extract_headers(info),
+        "protocol": proto,
+        "format_id": fmt_id,
     }
 
 
 def _handle_test_cookies(_req):
     tmp_cookie, has_cookie = _snapshot_cookiefile()
     opts = _base_opts()
-    opts["format"] = "bestaudio/best"
+    opts["extractor_args"] = {"youtube": {"player_client": ["web_safari", "web", "tv"]}}
+    opts["format"] = "bestaudio[protocol^=m3u8]/best[protocol^=m3u8][acodec!=none]/bestaudio/best"
     if has_cookie:
         opts["cookiefile"] = tmp_cookie
     try:
