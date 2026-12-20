@@ -284,6 +284,7 @@ func (m *Manager) waitUntilReady(done <-chan struct{}) {
 			if m.log != nil {
 				m.log.Info("bgutil PO Token server ready (http://%s:%d, v%s)", m.host, m.port, ver)
 			}
+			go m.warmUp()
 			return
 		}
 		select {
@@ -294,6 +295,24 @@ func (m *Manager) waitUntilReady(done <-chan struct{}) {
 		case <-time.After(300 * time.Millisecond):
 		}
 	}
+}
+
+func (m *Manager) warmUp() {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	url := fmt.Sprintf("http://%s:%d/get_pot", m.host, m.port)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader("{}"))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	cli := &http.Client{Timeout: 15 * time.Second}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+	_ = resp.Body.Close()
 }
 
 func (m *Manager) scanLogs(r io.Reader, isErr bool) {
@@ -308,7 +327,11 @@ func (m *Manager) scanLogs(r io.Reader, isErr bool) {
 			m.log.Warn("bgutil-pot: %s", line)
 			continue
 		}
-		if strings.Contains(line, "Started POT server") {
+		if strings.Contains(line, "Started POT server") ||
+			strings.Contains(line, "poToken:") ||
+			strings.Contains(line, "Generated IntegrityToken:") ||
+			strings.Contains(line, "Generating POT for") ||
+			strings.Contains(line, "Using challenge from") {
 			continue
 		}
 		m.log.Info("bgutil-pot: %s", line)

@@ -23,6 +23,11 @@
     currentMedia: null, // { type: 'youtube'|'radio', id, title, channel, duration, live, url, source }
     playerMode: 'video', // 'video' | 'audio' | 'embed'
     playerQuality: '480',
+    seekOffsetSec: 0,
+    seekDragging: false,
+    activeDurationSec: 0,
+    volume: 1,
+    muted: false,
     lastSearchQuery: '',
     ytResults: [],
     ytRelated: [],
@@ -127,6 +132,33 @@
     }
     const total = Math.max(0, Math.floor(Number(value) || 0));
     if (total === 0) return '';
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad = (n) => String(n).padStart(2, '0');
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  }
+
+  function parseDurationSeconds(value) {
+    if (value === null || value === undefined || value === '') return 0;
+    if (typeof value === 'number') {
+      return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+    }
+    const trimmed = String(value).trim();
+    if (!trimmed) return 0;
+    if (trimmed.includes(':')) {
+      const parts = trimmed.split(':').map((p) => Number(p.trim()));
+      if (parts.some((p) => !Number.isFinite(p) || p < 0)) return 0;
+      if (parts.length === 2) return Math.floor(parts[0] * 60 + parts[1]);
+      if (parts.length === 3) return Math.floor(parts[0] * 3600 + parts[1] * 60 + parts[2]);
+      return 0;
+    }
+    const num = Number(trimmed);
+    return Number.isFinite(num) && num > 0 ? Math.floor(num) : 0;
+  }
+
+  function formatTimeClock(sec) {
+    const total = Math.max(0, Math.floor(Number(sec) || 0));
     const h = Math.floor(total / 3600);
     const m = Math.floor((total % 3600) / 60);
     const s = total % 60;
@@ -891,6 +923,120 @@
   /* Tab 2: YouTube, Video Player & Radio                                       */
   /* -------------------------------------------------------------------------- */
 
+  function getActiveMediaEl() {
+    if (state.playerMode === 'video') return $('player-video');
+    if (state.playerMode === 'audio') return $('player-audio');
+    return null;
+  }
+
+  function setPlayerLoading(loading, text = 'Đang tải luồng...') {
+    const overlay = $('player-video-loading');
+    const label = $('player-video-loading-text');
+    if (label && text) label.textContent = text;
+    if (overlay) {
+      overlay.classList.toggle('hidden', !loading || state.playerMode !== 'video');
+    }
+    const hint = $('player-audio-hint');
+    if (hint && state.playerMode === 'audio' && state.currentMedia) {
+      if (loading) {
+        hint.textContent = text;
+      } else if (state.currentMedia.type === 'radio') {
+        hint.textContent = `Đang phát trực tiếp đài Radio qua máy chủ (${state.currentMedia.source || 'Stream'}).`;
+      } else {
+        hint.textContent = 'Đang phát luồng âm thanh MP3 chuyển mã qua máy chủ.';
+      }
+    }
+  }
+
+  function syncVolumeUI() {
+    const volSlider = $('player-volume');
+    const volIcon = $('player-vol-icon');
+    const mutedIcon = $('player-muted-icon');
+    const effective = state.muted ? 0 : state.volume;
+    if (volSlider) {
+      volSlider.value = String(effective);
+      volSlider.style.setProperty('--seek-pct', `${Math.round(effective * 100)}%`);
+    }
+    const isMuted = effective <= 0.001;
+    if (volIcon) volIcon.classList.toggle('hidden', isMuted);
+    if (mutedIcon) mutedIcon.classList.toggle('hidden', !isMuted);
+  }
+
+  function syncTimelineUI() {
+    const el = getActiveMediaEl();
+    const curEl = $('player-time-current');
+    const totEl = $('player-time-total');
+    const seekEl = $('player-seek');
+    const playIcon = $('player-play-icon');
+    const pauseIcon = $('player-pause-icon');
+    const viz = $('player-audio-visualizer');
+
+    const playing = Boolean(el && !el.paused && !el.ended);
+    if (playIcon) playIcon.classList.toggle('hidden', playing);
+    if (pauseIcon) pauseIcon.classList.toggle('hidden', !playing);
+    if (viz) viz.classList.toggle('paused', !playing || state.playerMode !== 'audio');
+
+    if (!curEl || !totEl || !seekEl) return;
+
+    const item = state.currentMedia;
+    const isLive = Boolean(!item || item.live || item.type === 'radio');
+    const pos = el ? Math.max(0, state.seekOffsetSec + (Number.isFinite(el.currentTime) ? el.currentTime : 0)) : state.seekOffsetSec;
+    const total = isLive ? 0 : state.activeDurationSec;
+
+    if (!state.seekDragging) {
+      curEl.textContent = formatTimeClock(pos);
+    }
+
+    if (total > 0) {
+      totEl.textContent = formatTimeClock(total);
+      seekEl.disabled = false;
+      seekEl.max = String(total);
+      if (!state.seekDragging) {
+        const clamped = Math.min(total, Math.floor(pos));
+        seekEl.value = String(clamped);
+        const pct = Math.min(100, Math.max(0, (clamped / total) * 100));
+        seekEl.style.setProperty('--seek-pct', `${pct}%`);
+      }
+    } else {
+      totEl.textContent = isLive ? 'LIVE' : '--:--';
+      seekEl.disabled = true;
+      seekEl.max = '100';
+      seekEl.value = isLive ? '100' : '0';
+      seekEl.style.setProperty('--seek-pct', isLive ? '100%' : '0%');
+    }
+  }
+
+  function loadStreamAt(offsetSec) {
+    const item = state.currentMedia;
+    if (!item) return;
+    const safeOffset = (item.live || item.type === 'radio') ? 0 : Math.max(0, Math.floor(Number(offsetSec) || 0));
+    state.seekOffsetSec = safeOffset;
+    state.seekDragging = false;
+
+    const tParam = safeOffset > 0 ? `&t=${encodeURIComponent(safeOffset)}` : '';
+    const loadMsg = safeOffset > 0 ? `Đang tua tới ${formatTimeClock(safeOffset)}...` : 'Đang tải luồng...';
+
+    const el = getActiveMediaEl();
+    if (!el) return;
+    el.volume = state.volume;
+    el.muted = state.muted;
+
+    if (state.playerMode === 'video' && item.type === 'youtube') {
+      const q = encodeURIComponent(state.playerQuality || '480');
+      el.src = `/stream.mp4?id=${encodeURIComponent(item.id)}&q=${q}${tParam}`;
+    } else if (state.playerMode === 'audio') {
+      if (item.type === 'radio') {
+        el.src = `/stream.mp3?url=${encodeURIComponent(item.url)}`;
+      } else {
+        el.src = `/stream.mp3?id=${encodeURIComponent(item.id)}${tParam}`;
+      }
+    }
+
+    setPlayerLoading(true, loadMsg);
+    syncTimelineUI();
+    el.play().catch(() => {});
+  }
+
   function clearMediaElements() {
     const video = $('player-video');
     const audio = $('player-audio');
@@ -909,15 +1055,20 @@
     if (embedSlot) {
       embedSlot.innerHTML = '';
     }
+    setPlayerLoading(false);
   }
 
   function stopMediaPlayer() {
     clearMediaElements();
     state.currentMedia = null;
+    state.seekOffsetSec = 0;
+    state.activeDurationSec = 0;
+    state.seekDragging = false;
+    $('player-transport')?.classList.add('hidden');
     $('media-player-card').classList.add('hidden');
   }
 
-  function renderActivePlayer() {
+  function renderActivePlayer(initialOffset = 0) {
     const item = state.currentMedia;
     if (!item) {
       stopMediaPlayer();
@@ -943,6 +1094,7 @@
       liveBadge.classList.remove('hidden');
       durBadge.classList.add('hidden');
       state.playerMode = 'audio';
+      state.activeDurationSec = 0;
     } else {
       srcBadge.textContent = 'YouTube';
       srcBadge.className = 'badge badge--accent';
@@ -950,6 +1102,7 @@
       const durText = formatDuration(item.duration);
       durBadge.textContent = durText;
       durBadge.classList.toggle('hidden', !durText || Boolean(item.live));
+      state.activeDurationSec = item.live ? 0 : parseDurationSeconds(item.duration);
     }
 
     // Mode buttons availability
@@ -968,29 +1121,27 @@
     const videoWrap = $('player-video-wrap');
     const audioWrap = $('player-audio-wrap');
     const embedWrap = $('player-embed-wrap');
+    const transport = $('player-transport');
+    const fsBtn = $('player-fullscreen-btn');
     videoWrap.classList.add('hidden');
     audioWrap.classList.add('hidden');
     embedWrap.classList.add('hidden');
 
     if (state.playerMode === 'video' && item.type === 'youtube') {
       videoWrap.classList.remove('hidden');
-      const video = $('player-video');
-      const q = encodeURIComponent(state.playerQuality || '480');
-      video.src = `/stream.mp4?id=${encodeURIComponent(item.id)}&q=${q}`;
-      video.play().catch(() => {});
+      transport.classList.remove('hidden');
+      fsBtn.classList.remove('hidden');
+      syncVolumeUI();
+      loadStreamAt(initialOffset);
     } else if (state.playerMode === 'audio') {
       audioWrap.classList.remove('hidden');
-      const audio = $('player-audio');
-      const hint = $('player-audio-hint');
-      if (item.type === 'radio') {
-        audio.src = `/stream.mp3?url=${encodeURIComponent(item.url)}`;
-        hint.textContent = `Đang phát trực tiếp đài Radio qua máy chủ (${item.source || 'Stream'}).`;
-      } else {
-        audio.src = `/stream.mp3?id=${encodeURIComponent(item.id)}`;
-        hint.textContent = 'Đang phát luồng âm thanh MP3 chuyển mã qua máy chủ.';
-      }
-      audio.play().catch(() => {});
+      transport.classList.remove('hidden');
+      fsBtn.classList.add('hidden');
+      syncVolumeUI();
+      loadStreamAt(initialOffset);
     } else if (state.playerMode === 'embed' && item.type === 'youtube') {
+      transport.classList.add('hidden');
+      fsBtn.classList.add('hidden');
       embedWrap.classList.remove('hidden');
       const slot = $('player-embed-slot');
       if (isValidYouTubeId(item.id)) {
@@ -1215,16 +1366,140 @@
         if (!state.currentMedia || btn.disabled) return;
         const mode = btn.dataset.playerMode;
         if (state.playerMode === mode) return;
+        const el = getActiveMediaEl();
+        const curPos = (state.currentMedia.live || state.currentMedia.type === 'radio')
+          ? 0
+          : Math.floor(state.seekOffsetSec + (el && Number.isFinite(el.currentTime) ? el.currentTime : 0));
         state.playerMode = mode;
-        renderActivePlayer();
+        renderActivePlayer(curPos);
       });
     });
 
     $('player-quality').addEventListener('change', (e) => {
       state.playerQuality = e.target.value;
       if (state.currentMedia && state.currentMedia.type === 'youtube' && state.playerMode === 'video') {
-        renderActivePlayer();
+        const el = getActiveMediaEl();
+        const curPos = state.currentMedia.live
+          ? 0
+          : Math.floor(state.seekOffsetSec + (el && Number.isFinite(el.currentTime) ? el.currentTime : 0));
+        renderActivePlayer(curPos);
       }
+    });
+
+    // Transport & Timeline controls
+    const togglePlayPause = () => {
+      const el = getActiveMediaEl();
+      if (!el || !state.currentMedia) return;
+      if (el.paused || el.ended) {
+        el.play().catch(() => {});
+      } else {
+        el.pause();
+      }
+    };
+
+    $('player-play-btn')?.addEventListener('click', togglePlayPause);
+    $('player-video')?.addEventListener('click', togglePlayPause);
+    $('player-video')?.addEventListener('dblclick', () => {
+      const stage = $('player-stage');
+      if (!stage) return;
+      if (document.fullscreenElement) {
+        document.exitFullscreen?.().catch(() => {});
+      } else {
+        stage.requestFullscreen?.().catch(() => {});
+      }
+    });
+
+    $('player-fullscreen-btn')?.addEventListener('click', () => {
+      const stage = $('player-stage');
+      if (!stage) return;
+      if (document.fullscreenElement) {
+        document.exitFullscreen?.().catch(() => {});
+      } else {
+        stage.requestFullscreen?.().catch(() => {});
+      }
+    });
+
+    const seekEl = $('player-seek');
+    if (seekEl) {
+      seekEl.addEventListener('input', () => {
+        if (seekEl.disabled) return;
+        state.seekDragging = true;
+        const val = Math.max(0, Number(seekEl.value) || 0);
+        const max = Math.max(1, Number(seekEl.max) || 1);
+        $('player-time-current').textContent = formatTimeClock(val);
+        seekEl.style.setProperty('--seek-pct', `${Math.min(100, Math.max(0, (val / max) * 100))}%`);
+      });
+
+      seekEl.addEventListener('change', () => {
+        if (seekEl.disabled) return;
+        state.seekDragging = false;
+        const target = Math.max(0, Math.floor(Number(seekEl.value) || 0));
+        const el = getActiveMediaEl();
+        if (el && target >= state.seekOffsetSec && el.buffered && el.buffered.length > 0) {
+          const rel = target - state.seekOffsetSec;
+          for (let i = 0; i < el.buffered.length; i += 1) {
+            if (rel >= el.buffered.start(i) && rel <= el.buffered.end(i)) {
+              try {
+                el.currentTime = rel;
+                syncTimelineUI();
+                return;
+              } catch {}
+            }
+          }
+        }
+        loadStreamAt(target);
+      });
+    }
+
+    $('player-mute-btn')?.addEventListener('click', () => {
+      state.muted = !state.muted;
+      if (!state.muted && state.volume <= 0.01) state.volume = 0.5;
+      const el = getActiveMediaEl();
+      if (el) {
+        el.muted = state.muted;
+        el.volume = state.volume;
+      }
+      syncVolumeUI();
+    });
+
+    $('player-volume')?.addEventListener('input', (e) => {
+      const v = Math.min(1, Math.max(0, Number(e.target.value) || 0));
+      state.volume = v;
+      state.muted = v <= 0.001;
+      const el = getActiveMediaEl();
+      if (el) {
+        el.volume = v;
+        el.muted = state.muted;
+      }
+      syncVolumeUI();
+    });
+
+    [$('player-video'), $('player-audio')].forEach((mediaEl) => {
+      if (!mediaEl) return;
+      mediaEl.addEventListener('timeupdate', syncTimelineUI);
+      mediaEl.addEventListener('play', syncTimelineUI);
+      mediaEl.addEventListener('pause', syncTimelineUI);
+      mediaEl.addEventListener('ended', syncTimelineUI);
+      mediaEl.addEventListener('waiting', () => {
+        if (mediaEl === getActiveMediaEl()) setPlayerLoading(true, 'Đang đệm dữ liệu...');
+      });
+      mediaEl.addEventListener('playing', () => {
+        if (mediaEl === getActiveMediaEl()) {
+          setPlayerLoading(false);
+          syncTimelineUI();
+        }
+      });
+      mediaEl.addEventListener('canplay', () => {
+        if (mediaEl === getActiveMediaEl()) setPlayerLoading(false);
+      });
+      mediaEl.addEventListener('loadedmetadata', () => {
+        if (mediaEl === getActiveMediaEl()) {
+          if (state.activeDurationSec <= 0 && Number.isFinite(mediaEl.duration) && mediaEl.duration > 0) {
+            state.activeDurationSec = Math.floor(mediaEl.duration);
+          }
+          syncTimelineUI();
+        }
+      });
     });
 
     const handleGridClick = (e) => {

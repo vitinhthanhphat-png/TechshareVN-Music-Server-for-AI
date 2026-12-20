@@ -427,14 +427,39 @@
 
           <div id="player-stage" class="player-stage">
             <div id="player-video-wrap" class="media-wrap hidden">
-              <video id="player-video" controls playsinline preload="none"></video>
+              <div class="video-box">
+                <video id="player-video" playsinline preload="none"></video>
+                <div id="player-video-loading" class="media-loading hidden">
+                  <div class="spinner" aria-hidden="true"></div>
+                  <span id="player-video-loading-text">Đang tải luồng...</span>
+                </div>
+              </div>
             </div>
             <div id="player-audio-wrap" class="media-wrap media-wrap--audio hidden">
-              <div class="audio-visualizer-bar" aria-hidden="true">
+              <div id="player-audio-visualizer" class="audio-visualizer-bar paused" aria-hidden="true">
                 <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
               </div>
-              <audio id="player-audio" controls preload="none"></audio>
+              <audio id="player-audio" preload="none" class="sr-only"></audio>
               <p id="player-audio-hint" class="muted small">Đang phát luồng âm thanh MP3 qua máy chủ.</p>
+            </div>
+            <div id="player-transport" class="player-transport hidden">
+              <button id="player-play-btn" type="button" class="transport-btn" aria-label="Phát / Tạm dừng" title="Phát / Tạm dừng">
+                <svg id="player-play-icon" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"></polygon></svg>
+                <svg id="player-pause-icon" class="hidden" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect></svg>
+              </button>
+              <span id="player-time-current" class="transport-time mono">0:00</span>
+              <div class="transport-seek-wrap">
+                <input id="player-seek" type="range" class="transport-seek" min="0" max="100" value="0" step="1" aria-label="Tua thời gian">
+              </div>
+              <span id="player-time-total" class="transport-time mono">0:00</span>
+              <button id="player-mute-btn" type="button" class="transport-btn" aria-label="Tắt / Bật tiếng" title="Tắt / Bật tiếng">
+                <svg id="player-vol-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path></svg>
+                <svg id="player-muted-icon" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>
+              </button>
+              <input id="player-volume" type="range" class="transport-volume" min="0" max="1" step="0.05" value="1" aria-label="Âm lượng">
+              <button id="player-fullscreen-btn" type="button" class="transport-btn hidden" aria-label="Toàn màn hình" title="Toàn màn hình">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+              </button>
             </div>
             <div id="player-embed-wrap" class="media-wrap media-wrap--embed hidden">
               <div id="player-embed-slot" class="embed-slot"></div>

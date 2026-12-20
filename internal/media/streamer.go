@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -109,7 +110,13 @@ func (s *Streamer) tryAcquire() (func(), bool) {
 }
 
 // StreamAudio resolves and transcodes audio to MP3 24kHz mono 64k for robot speakers.
-func (s *Streamer) StreamAudio(w http.ResponseWriter, r *http.Request, vid, rawURL string) error {
+// When startSec > 0, ffmpeg seeks before decoding (-ss).
+func (s *Streamer) StreamAudio(w http.ResponseWriter, r *http.Request, vid, rawURL string, startSec int) error {
+	if startSec < 0 {
+		startSec = 0
+	} else if startSec > 86400 {
+		startSec = 86400
+	}
 	if vid != "" && !security.ValidYouTubeID(vid) {
 		return errors.New("invalid YouTube video id")
 	}
@@ -145,6 +152,7 @@ func (s *Streamer) StreamAudio(w http.ResponseWriter, r *http.Request, vid, rawU
 	var title string
 	var resFormatID string
 	var resProtocol string
+	var resDuration int
 	var lastStderr string
 	var lastErr error
 
@@ -168,9 +176,19 @@ func (s *Streamer) StreamAudio(w http.ResponseWriter, r *http.Request, vid, rawU
 		title = res.Title
 		resFormatID = res.FormatID
 		resProtocol = res.Protocol
+		resDuration = res.Duration
 
-		args := []string{"-hide_banner", "-loglevel", "error", "-protocol_whitelist", "http,https,tcp,tls,crypto,data,hls"}
+		args := []string{
+			"-hide_banner", "-loglevel", "error",
+			"-protocol_whitelist", "http,https,tcp,tls,crypto,data,hls",
+			"-fflags", "+nobuffer",
+			"-probesize", "131072",
+			"-analyzeduration", "500000",
+		}
 		args = append(args, netOpts(res.URL, res.Protocol, res.HTTPHeaders)...)
+		if startSec > 0 {
+			args = append(args, "-ss", strconv.Itoa(startSec))
+		}
 		args = append(args, "-i", res.URL, "-vn", "-ac", "1", "-ar", "24000", "-b:a", "64k", "-f", "mp3", "pipe:1")
 
 		stderrBuf := &limitedBuffer{max: 4096}
@@ -246,6 +264,9 @@ func (s *Streamer) StreamAudio(w http.ResponseWriter, r *http.Request, vid, rawU
 	w.Header().Set("Content-Type", "audio/mpeg")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "close")
+	if resDuration > 0 {
+		w.Header().Set("X-Duration-Seconds", strconv.Itoa(resDuration))
+	}
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Headers", "*")
 	w.WriteHeader(http.StatusOK)
@@ -276,8 +297,13 @@ func (s *Streamer) StreamAudio(w http.ResponseWriter, r *http.Request, vid, rawU
 }
 
 // StreamVideo streams a YouTube video in progressive MP4 proxy mode (with Range seeking)
-// or fragmented MP4 mux mode via ffmpeg.
-func (s *Streamer) StreamVideo(w http.ResponseWriter, r *http.Request, vid, quality string) error {
+// or fragmented MP4 HLS/mux mode via ffmpeg. When startSec > 0, ffmpeg seeks via -ss.
+func (s *Streamer) StreamVideo(w http.ResponseWriter, r *http.Request, vid, quality string, startSec int) error {
+	if startSec < 0 {
+		startSec = 0
+	} else if startSec > 86400 {
+		startSec = 86400
+	}
 	if !security.ValidYouTubeID(vid) {
 		return errors.New("invalid YouTube video id")
 	}
@@ -316,21 +342,21 @@ func (s *Streamer) StreamVideo(w http.ResponseWriter, r *http.Request, vid, qual
 	}
 
 	if res.Mode == "hls" || (res.URL != "" && isHLSStream(res.URL, res.Protocol)) {
-		return s.streamHLSVideo(w, r, vid, quality, cacheKey, res)
+		return s.streamHLSVideo(w, r, vid, quality, cacheKey, res, startSec)
 	}
 	if res.Mode == "progressive" && res.URL != "" {
-		return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, res)
+		return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, res, startSec)
 	}
 	if res.Mode == "mux" && res.VideoURL != "" && res.AudioURL != "" {
-		return s.streamMuxedVideo(w, r, vid, quality, cacheKey, res)
+		return s.streamMuxedVideo(w, r, vid, quality, cacheKey, res, startSec)
 	}
 	if res.URL != "" {
-		return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, res)
+		return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, res, startSec)
 	}
 	return errors.New("no playable video stream resolved")
 }
 
-func (s *Streamer) streamHLSVideo(w http.ResponseWriter, r *http.Request, vid, quality, cacheKey string, res ytdlp.VideoResult) error {
+func (s *Streamer) streamHLSVideo(w http.ResponseWriter, r *http.Request, vid, quality, cacheKey string, res ytdlp.VideoResult, startSec int) error {
 	if s.ffmpegBin == "" {
 		return errors.New("ffmpeg not available")
 	}
@@ -345,8 +371,17 @@ func (s *Streamer) streamHLSVideo(w http.ResponseWriter, r *http.Request, vid, q
 			return fmt.Errorf("blocked video stream URL: %w", err)
 		}
 
-		args := []string{"-hide_banner", "-loglevel", "error", "-protocol_whitelist", "http,https,tcp,tls,crypto,data,hls"}
+		args := []string{
+			"-hide_banner", "-loglevel", "error",
+			"-protocol_whitelist", "http,https,tcp,tls,crypto,data,hls",
+			"-fflags", "+nobuffer",
+			"-probesize", "524288",
+			"-analyzeduration", "1000000",
+		}
 		args = append(args, netOpts(res.URL, res.Protocol, res.HTTPHeaders)...)
+		if startSec > 0 {
+			args = append(args, "-ss", strconv.Itoa(startSec))
+		}
 		args = append(args,
 			"-i", res.URL,
 			"-c:v", "copy",
@@ -396,13 +431,13 @@ func (s *Streamer) streamHLSVideo(w http.ResponseWriter, r *http.Request, vid, q
 					continue
 				}
 				if refreshed.Mode == "progressive" && refreshed.URL != "" {
-					return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, refreshed)
+					return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, refreshed, startSec)
 				}
 				if refreshed.Mode == "mux" && refreshed.VideoURL != "" && refreshed.AudioURL != "" {
-					return s.streamMuxedVideo(w, r, vid, quality, cacheKey, refreshed)
+					return s.streamMuxedVideo(w, r, vid, quality, cacheKey, refreshed, startSec)
 				}
 				if refreshed.URL != "" {
-					return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, refreshed)
+					return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, refreshed, startSec)
 				}
 			}
 		}
@@ -434,6 +469,9 @@ func (s *Streamer) streamHLSVideo(w http.ResponseWriter, r *http.Request, vid, q
 	w.Header().Set("Content-Type", "video/mp4")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "close")
+	if res.Duration > 0 {
+		w.Header().Set("X-Duration-Seconds", strconv.Itoa(res.Duration))
+	}
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Headers", "*")
 	w.WriteHeader(http.StatusOK)
@@ -463,9 +501,9 @@ func (s *Streamer) streamHLSVideo(w http.ResponseWriter, r *http.Request, vid, q
 	}
 }
 
-func (s *Streamer) streamProgressiveVideo(w http.ResponseWriter, r *http.Request, vid, quality, cacheKey string, res ytdlp.VideoResult) error {
-	if isHLSStream(res.URL, res.Protocol) {
-		return s.streamHLSVideo(w, r, vid, quality, cacheKey, res)
+func (s *Streamer) streamProgressiveVideo(w http.ResponseWriter, r *http.Request, vid, quality, cacheKey string, res ytdlp.VideoResult, startSec int) error {
+	if isHLSStream(res.URL, res.Protocol) || startSec > 0 {
+		return s.streamHLSVideo(w, r, vid, quality, cacheKey, res, startSec)
 	}
 	var resp *http.Response
 	for attempt := 0; attempt < 2; attempt++ {
@@ -491,10 +529,10 @@ func (s *Streamer) streamProgressiveVideo(w http.ResponseWriter, r *http.Request
 				refreshed, refErr := s.ytdlp.ResolveVideoWithFallback(r.Context(), vid, quality, true)
 				if refErr == nil {
 					if refreshed.Mode == "hls" || (refreshed.URL != "" && isHLSStream(refreshed.URL, refreshed.Protocol)) {
-						return s.streamHLSVideo(w, r, vid, quality, cacheKey, refreshed)
+						return s.streamHLSVideo(w, r, vid, quality, cacheKey, refreshed, startSec)
 					}
 					if refreshed.Mode == "mux" && refreshed.VideoURL != "" && refreshed.AudioURL != "" {
-						return s.streamMuxedVideo(w, r, vid, quality, cacheKey, refreshed)
+						return s.streamMuxedVideo(w, r, vid, quality, cacheKey, refreshed, startSec)
 					}
 					if refreshed.URL != "" {
 						res = refreshed
@@ -510,10 +548,10 @@ func (s *Streamer) streamProgressiveVideo(w http.ResponseWriter, r *http.Request
 			refreshed, refErr := s.ytdlp.ResolveVideoWithFallback(r.Context(), vid, quality, true)
 			if refErr == nil {
 				if refreshed.Mode == "hls" || (refreshed.URL != "" && isHLSStream(refreshed.URL, refreshed.Protocol)) {
-					return s.streamHLSVideo(w, r, vid, quality, cacheKey, refreshed)
+					return s.streamHLSVideo(w, r, vid, quality, cacheKey, refreshed, startSec)
 				}
 				if refreshed.Mode == "mux" && refreshed.VideoURL != "" && refreshed.AudioURL != "" {
-					return s.streamMuxedVideo(w, r, vid, quality, cacheKey, refreshed)
+					return s.streamMuxedVideo(w, r, vid, quality, cacheKey, refreshed, startSec)
 				}
 				if refreshed.URL != "" {
 					res = refreshed
@@ -534,6 +572,9 @@ func (s *Streamer) streamProgressiveVideo(w http.ResponseWriter, r *http.Request
 		ctype = "video/mp4"
 	}
 	w.Header().Set("Content-Type", ctype)
+	if res.Duration > 0 {
+		w.Header().Set("X-Duration-Seconds", strconv.Itoa(res.Duration))
+	}
 	if cl := resp.Header.Get("Content-Length"); cl != "" {
 		w.Header().Set("Content-Length", cl)
 	}
@@ -568,7 +609,7 @@ func (s *Streamer) streamProgressiveVideo(w http.ResponseWriter, r *http.Request
 	}
 }
 
-func (s *Streamer) streamMuxedVideo(w http.ResponseWriter, r *http.Request, vid, quality, cacheKey string, res ytdlp.VideoResult) error {
+func (s *Streamer) streamMuxedVideo(w http.ResponseWriter, r *http.Request, vid, quality, cacheKey string, res ytdlp.VideoResult, startSec int) error {
 	if s.ffmpegBin == "" {
 		return errors.New("ffmpeg not available")
 	}
@@ -587,11 +628,17 @@ func (s *Streamer) streamMuxedVideo(w http.ResponseWriter, r *http.Request, vid,
 		}
 
 		args := []string{"-hide_banner", "-loglevel", "error"}
-		args = append(args, "-protocol_whitelist", "http,https,tcp,tls,crypto,data,hls")
+		args = append(args, "-protocol_whitelist", "http,https,tcp,tls,crypto,data,hls", "-fflags", "+nobuffer", "-probesize", "524288", "-analyzeduration", "1000000")
 		args = append(args, netOpts(res.VideoURL, res.Protocol, res.HTTPHeaders)...)
+		if startSec > 0 {
+			args = append(args, "-ss", strconv.Itoa(startSec))
+		}
 		args = append(args, "-i", res.VideoURL)
-		args = append(args, "-protocol_whitelist", "http,https,tcp,tls,crypto,data,hls")
+		args = append(args, "-protocol_whitelist", "http,https,tcp,tls,crypto,data,hls", "-fflags", "+nobuffer", "-probesize", "524288", "-analyzeduration", "1000000")
 		args = append(args, netOpts(res.AudioURL, res.Protocol, res.HTTPHeaders)...)
+		if startSec > 0 {
+			args = append(args, "-ss", strconv.Itoa(startSec))
+		}
 		args = append(args, "-i", res.AudioURL)
 		args = append(args,
 			"-c:v", "copy",
@@ -636,10 +683,10 @@ func (s *Streamer) streamMuxedVideo(w http.ResponseWriter, r *http.Request, vid,
 			refreshed, refErr := s.ytdlp.ResolveVideoWithFallback(r.Context(), vid, quality, true)
 			if refErr == nil {
 				if refreshed.Mode == "hls" || (refreshed.URL != "" && isHLSStream(refreshed.URL, refreshed.Protocol)) {
-					return s.streamHLSVideo(w, r, vid, quality, cacheKey, refreshed)
+					return s.streamHLSVideo(w, r, vid, quality, cacheKey, refreshed, startSec)
 				}
 				if refreshed.Mode == "progressive" && refreshed.URL != "" {
-					return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, refreshed)
+					return s.streamProgressiveVideo(w, r, vid, quality, cacheKey, refreshed, startSec)
 				}
 				if refreshed.VideoURL != "" && refreshed.AudioURL != "" {
 					res = refreshed
@@ -676,6 +723,9 @@ func (s *Streamer) streamMuxedVideo(w http.ResponseWriter, r *http.Request, vid,
 	w.Header().Set("Content-Type", "video/mp4")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "close")
+	if res.Duration > 0 {
+		w.Header().Set("X-Duration-Seconds", strconv.Itoa(res.Duration))
+	}
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Headers", "*")
 	w.WriteHeader(http.StatusOK)
@@ -841,6 +891,9 @@ func (s *Streamer) streamAudioViaYtDlpPipe(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Content-Type", "audio/mpeg")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "close")
+	if resDuration > 0 {
+		w.Header().Set("X-Duration-Seconds", strconv.Itoa(resDuration))
+	}
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Headers", "*")
 	w.WriteHeader(http.StatusOK)
@@ -1016,7 +1069,7 @@ func buildYtDlpPipeArgs(formatSpec, vid, cookieTmp string) []string {
 		"--no-playlist",
 		"--no-progress",
 		"--color", "no_color",
-		"--extractor-args", "youtube:player_client=mweb,web_safari,web,tv_simply,default",
+		"--extractor-args", "youtube:player_client=web_safari,mweb,web,tv_simply,default",
 	}
 	if denoPath, err := exec.LookPath("deno"); err == nil && denoPath != "" {
 		args = append(args, "--js-runtimes", "deno:"+denoPath, "--remote-components", "ejs:github")

@@ -338,16 +338,16 @@ def _handle_resolve_audio(req):
     tmp_cookie, has_cookie = _snapshot_cookiefile()
     if vid:
         if not fallback_client:
-            opts["extractor_args"] = {"youtube": {"player_client": ["mweb", "web_safari", "web", "tv_simply"]}}
+            opts["extractor_args"] = {"youtube": {"player_client": ["web_safari"]}}
             opts["format"] = (
-                "bestaudio[protocol^=http][protocol!=http_dash_segments][acodec=opus]/"
-                "bestaudio[protocol^=http][protocol!=http_dash_segments]/"
                 "bestaudio[protocol^=m3u8]/"
                 "best[protocol^=m3u8][acodec!=none]/"
+                "bestaudio[protocol^=http][protocol!=http_dash_segments][acodec=opus]/"
+                "bestaudio[protocol^=http][protocol!=http_dash_segments]/"
                 "bestaudio/best"
             )
         else:
-            opts["extractor_args"] = {"youtube": {"player_client": ["default", "web_embedded", "tv", "ios"]}}
+            opts["extractor_args"] = {"youtube": {"player_client": ["mweb", "web", "tv_simply", "default"]}}
             opts["format"] = (
                 "bestaudio[protocol^=m3u8]/"
                 "best[protocol^=m3u8][acodec!=none]/"
@@ -388,6 +388,7 @@ def _handle_resolve_audio(req):
         "protocol": str((info or {}).get("protocol") or ""),
         "ext": str((info or {}).get("ext") or ""),
         "format_id": str((info or {}).get("format_id") or ""),
+        "duration": int((info or {}).get("duration") or 0),
     }
 
 
@@ -402,27 +403,18 @@ def _handle_resolve_video(req):
     fallback_client = bool(req.get("fallback_client"))
     page = f"https://www.youtube.com/watch?v={vid}"
     clients = (
-        ["default", "web_embedded", "tv", "ios"]
+        ["mweb", "web", "tv_simply", "default"]
         if fallback_client
-        else ["mweb", "web_safari", "web", "tv_simply"]
+        else ["web_safari"]
     )
-    if q == "360":
-        fmt = (
-            f"best[protocol^=http][protocol!=http_dash_segments][ext=mp4][height<={q}][acodec!=none][vcodec!=none]/"
-            f"18/"
-            f"best[protocol^=m3u8][height<={q}][acodec!=none][vcodec!=none]/"
-            f"bestvideo[protocol^=http][protocol!=http_dash_segments][height<={q}][vcodec^=avc1]+bestaudio[protocol^=http][protocol!=http_dash_segments][ext=m4a]/"
-            f"bestvideo[protocol^=http][protocol!=http_dash_segments][height<={q}]+bestaudio[protocol^=http][protocol!=http_dash_segments]/"
-            f"bestvideo[height<={q}]+bestaudio/best[height<={q}]"
-        )
-    else:
-        fmt = (
-            f"best[protocol^=m3u8][height<={q}][acodec!=none][vcodec!=none]/"
-            f"bestvideo[protocol^=http][protocol!=http_dash_segments][height<={q}][vcodec^=avc1]+bestaudio[protocol^=http][protocol!=http_dash_segments][ext=m4a]/"
-            f"bestvideo[protocol^=http][protocol!=http_dash_segments][height<={q}]+bestaudio[protocol^=http][protocol!=http_dash_segments]/"
-            f"bestvideo[height<={q}][vcodec^=avc1]+bestaudio[ext=m4a]/"
-            f"bestvideo[height<={q}]+bestaudio/best[height<={q}]"
-        )
+    fmt = (
+        f"best[protocol^=m3u8][height<={q}][acodec!=none][vcodec!=none]/"
+        f"best[protocol^=http][protocol!=http_dash_segments][ext=mp4][height<={q}][acodec!=none][vcodec!=none]/"
+        f"18/"
+        f"bestvideo[protocol^=http][protocol!=http_dash_segments][height<={q}][vcodec^=avc1]+bestaudio[protocol^=http][protocol!=http_dash_segments][ext=m4a]/"
+        f"bestvideo[protocol^=http][protocol!=http_dash_segments][height<={q}]+bestaudio[protocol^=http][protocol!=http_dash_segments]/"
+        f"bestvideo[height<={q}]+bestaudio/best[height<={q}]"
+    )
 
     tmp_cookie, has_cookie = _snapshot_cookiefile()
     try:
@@ -456,6 +448,7 @@ def _handle_resolve_video(req):
                 "http_headers": headers,
                 "protocol": str(video_fmt.get("protocol") or ""),
                 "format_id": f"{video_fmt.get('format_id') or ''}+{audio_fmt.get('format_id') or ''}",
+                "duration": int(info.get("duration") or 0),
             }
 
     stream_url = info.get("url") or ""
@@ -477,6 +470,7 @@ def _handle_resolve_video(req):
         "http_headers": _extract_headers(info),
         "protocol": proto,
         "format_id": fmt_id,
+        "duration": int(info.get("duration") or 0),
     }
 
 

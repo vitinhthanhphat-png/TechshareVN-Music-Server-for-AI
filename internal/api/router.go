@@ -403,7 +403,11 @@ func (s *Server) handleStreamAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	if err := s.streamer.StreamAudio(w, r, vid, rawURL); err != nil {
+	startSec := parseClampedInt(r.URL.Query().Get("t"), 0, 0, 86400)
+	if err := s.streamer.StreamAudio(w, r, vid, rawURL, startSec); err != nil {
+		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+			return
+		}
 		if errors.Is(err, media.ErrBusy) {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 			return
@@ -438,7 +442,11 @@ func (s *Server) handleStreamVideo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	if err := s.streamer.StreamVideo(w, r, vid, q); err != nil {
+	startSec := parseClampedInt(r.URL.Query().Get("t"), 0, 0, 86400)
+	if err := s.streamer.StreamVideo(w, r, vid, q, startSec); err != nil {
+		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+			return
+		}
 		if errors.Is(err, media.ErrBusy) {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 			return
