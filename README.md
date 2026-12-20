@@ -43,6 +43,7 @@ curl http://127.0.0.1:8765/health
 ```
 
 ### Tương thích phần cứng
+- **ZimaOS / ZimaBoard / ZimaBlade / ZimaCube** — xem **[Hướng dẫn cài đặt chi tiết trên ZimaOS](docs/HUONG_DAN_ZIMAOS.md)**
 - **VPS / Server Linux** (`x86_64` / `arm64`)
 - **NAS Synology / TrueNAS / Unraid** (mount `./data` và `./music` vào shared folder)
 - **Raspberry Pi 4 / 5** (`linux/arm64`)
