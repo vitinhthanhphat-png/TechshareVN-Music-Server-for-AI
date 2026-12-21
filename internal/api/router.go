@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI/internal/auth"
@@ -61,9 +64,11 @@ type Server struct {
 	potMgr    *pot.Manager
 	ffmpegBin string
 	ffmpegOK  bool
-	port      int
-	startedAt time.Time
-	mux       *http.ServeMux
+	port            int
+	startedAt       time.Time
+	selfTestToken   string
+	selfTestRunning atomic.Bool
+	mux             *http.ServeMux
 }
 
 // NewServer creates and configures the HTTP API Server.
@@ -84,25 +89,31 @@ func NewServer(
 	ffmpegBin string,
 	port int,
 ) *Server {
+	var tok [32]byte
+	var selfTestToken string
+	if _, err := rand.Read(tok[:]); err == nil {
+		selfTestToken = hex.EncodeToString(tok[:])
+	}
 	s := &Server{
-		store:     store,
-		authMgr:   authMgr,
-		log:       log,
-		ytdlpMgr:  ytdlpMgr,
-		streamer:  streamer,
-		lib:       lib,
-		videoLib:  videoLib,
-		dlMgr:     dlMgr,
-		plMgr:     plMgr,
-		devMgr:    devMgr,
-		radioSvc:  radioSvc,
-		updater:   upd,
-		potMgr:    potMgr,
-		ffmpegBin: ffmpegBin,
-		ffmpegOK:  media.CheckFFmpeg(ffmpegBin),
-		port:      port,
-		startedAt: time.Now(),
-		mux:       http.NewServeMux(),
+		store:         store,
+		authMgr:       authMgr,
+		log:           log,
+		ytdlpMgr:      ytdlpMgr,
+		streamer:      streamer,
+		lib:           lib,
+		videoLib:      videoLib,
+		dlMgr:         dlMgr,
+		plMgr:         plMgr,
+		devMgr:        devMgr,
+		radioSvc:      radioSvc,
+		updater:       upd,
+		potMgr:        potMgr,
+		ffmpegBin:     ffmpegBin,
+		ffmpegOK:      media.CheckFFmpeg(ffmpegBin),
+		port:          port,
+		startedAt:     time.Now(),
+		selfTestToken: selfTestToken,
+		mux:           http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -218,6 +229,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/admin/settings", s.adminAuth(s.handleAdminSettingsGet))
 	s.mux.HandleFunc("POST /api/admin/settings", s.adminAuth(s.handleAdminSettingsSave))
 	s.mux.HandleFunc("GET /api/admin/devices", s.adminAuth(s.handleAdminDevicesGet))
+	s.mux.HandleFunc("POST /api/admin/devices/selftest", s.adminAuth(s.handleAdminDevicesSelfTest))
 	s.mux.HandleFunc("POST /api/admin/devices/client", s.adminAuth(s.handleAdminDeviceClientUpdate))
 	s.mux.HandleFunc("DELETE /api/admin/devices/client", s.adminAuth(s.handleAdminDeviceClientDelete))
 	s.mux.HandleFunc("POST /api/admin/devices/keys", s.adminAuth(s.handleAdminDeviceKeyCreate))
@@ -237,6 +249,7 @@ func (s *Server) public(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		clientIP := auth.ClientIP(r)
+		isSelfTest := s.isInternalSelfTest(r)
 		isLoopbackHealth := r.URL.Path == "/health" && (clientIP == "127.0.0.1" || clientIP == "::1")
 		isAdmin := s.authMgr.IsAuthenticated(r)
 		hasKey, _ := r.Context().Value(ctxKeyHasKey).(bool)
@@ -249,7 +262,7 @@ func (s *Server) public(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if !s.checkBridgeAccess(r) {
-			if !isLoopbackHealth {
+			if !isLoopbackHealth && !isSelfTest {
 				s.devMgr.RecordAttempt(clientIP, r.UserAgent(), r.URL.Path, requestDetail(r), false)
 			}
 			s.log.Warn("forbidden (missing/invalid key) from %s on %s", clientIP, r.URL.Path)
@@ -257,27 +270,46 @@ func (s *Server) public(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if !hasKey && !isAdmin && cfg.RequireDeviceApproval && !isLoopbackHealth && !s.devMgr.IsIPApproved(clientIP) {
-			s.devMgr.RecordAttempt(clientIP, r.UserAgent(), r.URL.Path, requestDetail(r), true)
+			if !isSelfTest {
+				s.devMgr.RecordAttempt(clientIP, r.UserAgent(), r.URL.Path, requestDetail(r), true)
+			}
 			s.log.Warn("pending approval: IP %s on %s", clientIP, r.URL.Path)
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "device pending approval"})
 			return
 		}
-		switch r.URL.Path {
-		case "/health":
-			// Only record external/device health checks when called via key or non-loopback so Docker healthcheck stays quiet.
-			if deviceID != "" || !isLoopbackHealth {
-				s.devMgr.RecordActivity(clientIP, r.UserAgent(), deviceID, "health", "")
+		if !isSelfTest {
+			switch r.URL.Path {
+			case "/health":
+				// Only record external/device health checks when called via key or non-loopback so Docker healthcheck stays quiet.
+				if deviceID != "" || !isLoopbackHealth {
+					s.devMgr.RecordActivity(clientIP, r.UserAgent(), deviceID, "health", "")
+				}
+			case "/search":
+				s.devMgr.RecordActivity(clientIP, r.UserAgent(), deviceID, "search", strings.TrimSpace(r.URL.Query().Get("q")))
+			case "/radio":
+				s.devMgr.RecordActivity(clientIP, r.UserAgent(), deviceID, "radio", strings.TrimSpace(r.URL.Query().Get("q")))
+			case "/stream_pcm":
+				track := strings.TrimSpace(r.URL.Query().Get("song") + " " + r.URL.Query().Get("artist"))
+				s.devMgr.RecordActivity(clientIP, r.UserAgent(), deviceID, "voice", track)
 			}
-		case "/search":
-			s.devMgr.RecordActivity(clientIP, r.UserAgent(), deviceID, "search", strings.TrimSpace(r.URL.Query().Get("q")))
-		case "/radio":
-			s.devMgr.RecordActivity(clientIP, r.UserAgent(), deviceID, "radio", strings.TrimSpace(r.URL.Query().Get("q")))
-		case "/stream_pcm":
-			track := strings.TrimSpace(r.URL.Query().Get("song") + " " + r.URL.Query().Get("artist"))
-			s.devMgr.RecordActivity(clientIP, r.UserAgent(), deviceID, "voice", track)
 		}
 		next(w, r)
 	}
+}
+
+func (s *Server) isInternalSelfTest(r *http.Request) bool {
+	if s.selfTestToken == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	addr, parseErr := netip.ParseAddr(strings.Trim(host, "[]"))
+	if parseErr != nil || !addr.Unmap().IsLoopback() {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Internal-SelfTest")), []byte(s.selfTestToken)) == 1
 }
 
 func (s *Server) checkBridgeAccess(r *http.Request) bool {
@@ -429,12 +461,14 @@ func (s *Server) handleStreamAudio(w http.ResponseWriter, r *http.Request) {
 	if label == "" {
 		label = rawURL
 	}
-	release, status, errMsg := s.devMgr.BeginStream(auth.ClientIP(r), r.UserAgent(), deviceID, "audio", label, s.authMgr.IsAuthenticated(r))
-	if status != 0 {
-		writeJSON(w, status, map[string]string{"error": errMsg})
-		return
+	if !s.isInternalSelfTest(r) {
+		release, status, errMsg := s.devMgr.BeginStream(auth.ClientIP(r), r.UserAgent(), deviceID, "audio", label, s.authMgr.IsAuthenticated(r))
+		if status != 0 {
+			writeJSON(w, status, map[string]string{"error": errMsg})
+			return
+		}
+		defer release()
 	}
-	defer release()
 	startSec := parseClampedInt(r.URL.Query().Get("t"), 0, 0, 86400)
 	if err := s.streamer.StreamAudio(w, r, vid, rawURL, startSec); err != nil {
 		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {

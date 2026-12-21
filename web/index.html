@@ -443,6 +443,54 @@
           <p class="field-hint mt-8">Lưu ý khi chạy Docker (ZimaOS): Nếu tất cả thiết bị đều hiện chung IP cầu nối như <code>172.17.0.1</code>, hãy đổi chế độ mạng (Network) của container sang <strong>Host</strong> trong cài đặt ứng dụng trên ZimaOS để thấy đúng IP thật <code>192.168.x.x</code> của từng loa.</p>
         </div>
 
+        <!-- Card 0.5: Loa R1 Compatibility Self-Test -->
+        <div id="r1-selftest-card" class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Kiểm thử tương thích Loa R1 (Self-Test)</h2>
+              <p class="card-desc">Giả lập chính xác thiết bị Phicomm R1 (<code>User-Agent: R1/1.0</code>, <code>Accept-Encoding: identity</code>, timeout cứng <code>10s</code>) qua 5 bước: <code>/health</code>, <code>/search</code>, <code>/related</code>, <code>/stream.mp3</code> và <code>/proxy.mp3</code>.</p>
+            </div>
+          </div>
+
+          <form id="r1-selftest-form" class="r1-test-form" novalidate>
+            <div class="field">
+              <label for="r1-test-target">Đích kiểm thử</label>
+              <select id="r1-test-target" class="select">
+                <option value="lan">URL LAN mặc định</option>
+                <option value="global_key">Khóa chung (Bridge Key)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="r1-test-query">Từ khóa tìm thử</label>
+              <input id="r1-test-query" type="text" class="input" value="nhạc trẻ" placeholder="Từ khóa tìm thử..." maxlength="80">
+            </div>
+            <div class="field r1-check-field">
+              <label class="r1-check-label" for="r1-test-proxy">
+                <input id="r1-test-proxy" type="checkbox" checked>
+                <span>Gồm Radio Proxy (VOV)</span>
+              </label>
+            </div>
+            <div class="field r1-submit-field">
+              <button id="btn-r1-selftest" type="submit" class="btn btn--primary">Chạy kiểm thử Loa R1</button>
+            </div>
+          </form>
+
+          <div id="r1-selftest-result" class="r1-selftest-result hidden" aria-live="polite"></div>
+
+          <details class="r1-guide-details mt-16">
+            <summary>Mẹo test thực tế bằng giọng nói trên Loa R1 (Option B)</summary>
+            <div class="r1-guide-body">
+              <p>Loa R1 mặc định sẽ thử phát trực tiếp từ YouTube trước, và chỉ chuyển sang dùng máy chủ NAS này khi kết nối YouTube thất bại.</p>
+              <p>Để kiểm tra thực tế bằng giọng nói mà không ảnh hưởng tới tính năng Trò chuyện AI (<code>api.tenclass.net</code>), hãy vào <strong>Router</strong> hoặc <strong>AdGuard Home</strong> và tạm chặn đúng <strong>2 tên miền</strong> sau (chỉ áp dụng riêng cho IP của loa R1):</p>
+              <ul class="r1-guide-list">
+                <li><code>www.youtube.com</code></li>
+                <li><code>googlevideo.com</code></li>
+              </ul>
+              <p class="muted small">Sau khi test xong và thấy loa hiện nhãn <span class="badge badge--r1">Loa R1</span> trong danh sách thiết bị bên dưới, bạn có thể gỡ chặn 2 tên miền này nếu muốn loa dùng lại YouTube trực tiếp.</p>
+            </div>
+          </details>
+        </div>
+
         <!-- Pending Approval Queue -->
         <div id="dev-pending-card" class="card dev-pending-card hidden">
           <div class="card-header">

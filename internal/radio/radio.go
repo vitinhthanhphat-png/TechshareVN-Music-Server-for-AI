@@ -31,6 +31,14 @@ var vovStations = []Station{
 	{Name: "VOV Giao thông TP.HCM", URL: "http://play.vovgiaothong.vn/live/gthcm/playlist.m3u8", Source: "VOV"},
 }
 
+// DefaultProxyTestURL returns the built-in radio stream URL used by the Loa R1 proxy self-test.
+func DefaultProxyTestURL() string {
+	if len(vovStations) > 0 && vovStations[0].URL != "" {
+		return vovStations[0].URL
+	}
+	return "http://audio-lss.vov.vn/live/vov2.m3u8"
+}
+
 type radioBrowserItem struct {
 	Name        string `json:"name"`
 	URL         string `json:"url"`

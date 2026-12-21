@@ -200,3 +200,79 @@ func TestDeviceApprovalWorkflow(t *testing.T) {
 		t.Fatalf("expected blocked to clear approved/pending, got %+v", rec)
 	}
 }
+
+func TestIsPhicommR1UAAndSnapshot(t *testing.T) {
+	cases := []struct {
+		ua   string
+		want bool
+	}{
+		{"R1/1.0", true},
+		{"r1/2.0", true},
+		{"  R1/1.0  ", true},
+		{"Mozilla/5.0", false},
+		{"", false},
+		{"R1", false},
+	}
+	for _, tc := range cases {
+		if got := IsPhicommR1UA(tc.ua); got != tc.want {
+			t.Errorf("IsPhicommR1UA(%q) = %v, want %v", tc.ua, got, tc.want)
+		}
+	}
+
+	dir := t.TempDir()
+	mgr, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	mgr.RecordActivity("192.168.1.10", "R1/1.0", "", "search", "nhac tre")
+	mgr.RecordActivity("192.168.1.20", "Mozilla/5.0", "", "health", "")
+
+	clients, _, _, _, _ := mgr.Snapshot()
+	if len(clients) != 2 {
+		t.Fatalf("expected 2 clients, got %d", len(clients))
+	}
+	byIP := make(map[string]ClientRecord, len(clients))
+	for _, c := range clients {
+		byIP[c.IP] = c
+	}
+	if !byIP["192.168.1.10"].IsR1 {
+		t.Errorf("expected R1/1.0 client to have IsR1=true, got %+v", byIP["192.168.1.10"])
+	}
+	if byIP["192.168.1.20"].IsR1 {
+		t.Errorf("expected Mozilla/5.0 client to have IsR1=false, got %+v", byIP["192.168.1.20"])
+	}
+}
+
+func TestGetKey(t *testing.T) {
+	dir := t.TempDir()
+	mgr, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	dk, err := mgr.CreateKey("Loa R1 Phong An", 2)
+	if err != nil {
+		t.Fatalf("CreateKey: %v", err)
+	}
+
+	got, ok := mgr.GetKey(dk.ID)
+	if !ok || got.ID != dk.ID || got.Key != dk.Key || got.Name != dk.Name {
+		t.Fatalf("GetKey failed: ok=%v got=%+v", ok, got)
+	}
+	// Mutating returned copy must not mutate internal state.
+	got.Name = "Mutated"
+	got2, ok := mgr.GetKey(dk.ID)
+	if !ok || got2.Name != dk.Name {
+		t.Fatalf("GetKey did not return safe copy: %+v", got2)
+	}
+
+	if _, ok := mgr.GetKey("nonexistent"); ok {
+		t.Fatal("expected missing key to return false")
+	}
+	if _, ok := mgr.GetKey("  "); ok {
+		t.Fatal("expected blank key id to return false")
+	}
+}

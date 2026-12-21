@@ -2897,6 +2897,225 @@
     }
   }
 
+  function isR1UserAgent(ua) {
+    return /^R1\//i.test(String(ua || '').trim());
+  }
+
+  function populateR1TestTargets(data) {
+    const sel = $('r1-test-target');
+    if (!sel) return;
+    const prevValue = sel.value || 'lan';
+    const lanBase = (data && data.lan_base_url) || window.location.origin;
+    const keys = (data && Array.isArray(data.keys)) ? data.keys : [];
+
+    sel.innerHTML = '';
+
+    const lanOpt = document.createElement('option');
+    lanOpt.value = 'lan';
+    lanOpt.textContent = `URL LAN mặc định (${lanBase})`;
+    sel.appendChild(lanOpt);
+
+    const globalOpt = document.createElement('option');
+    globalOpt.value = 'global_key';
+    globalOpt.textContent = 'Khóa chung (Bridge Key)';
+    sel.appendChild(globalOpt);
+
+    keys.forEach((k) => {
+      if (!k || !k.id) return;
+      const opt = document.createElement('option');
+      opt.value = `device_key:${k.id}`;
+      opt.textContent = `Khóa thiết bị: ${k.name || k.id}${k.enabled ? '' : ' (Đang tắt)'}`;
+      sel.appendChild(opt);
+    });
+
+    const stillExists = Array.from(sel.options).some((opt) => opt.value === prevValue);
+    sel.value = stillExists ? prevValue : 'lan';
+  }
+
+  function renderR1SelfTestResult(report) {
+    const box = $('r1-selftest-result');
+    if (!box || !report) return;
+
+    const overallRaw = String(report.overall || (report.ok ? 'pass' : 'fail')).toLowerCase();
+    const overall = (overallRaw === 'pass' || overallRaw === 'warn' || overallRaw === 'fail') ? overallRaw : 'fail';
+    const overallLabel = overall === 'pass' ? 'TƯƠNG THÍCH TỐT' : overall === 'warn' ? 'CẢNH BÁO ĐỘ TRỄ' : 'CHƯA ĐẠT';
+    const overallBadgeClass = overall === 'pass' ? 'badge--success' : overall === 'warn' ? 'badge--warning' : 'badge--danger';
+    const timeoutMs = Number(report.r1_timeout_ms) > 0 ? Number(report.r1_timeout_ms) : 10000;
+    const totalMs = Number(report.total_ms) || 0;
+    const testedUrl = String(report.tested_url || '');
+    const targetLabel = String(report.target_label || '');
+    const videoTitle = String(report.video_title || '');
+    const videoId = String(report.video_id || '');
+    const summaryText = String(report.summary || '');
+    const steps = Array.isArray(report.steps) ? report.steps : [];
+
+    const latencyTone = (ms) => {
+      const n = Number(ms) || 0;
+      if (n >= timeoutMs) return 'r1-metric--danger';
+      if (n >= timeoutMs * 0.7) return 'r1-metric--warn';
+      return '';
+    };
+
+    const stepsHtml = steps.map((step) => {
+      const stRaw = String(step.status || 'skip').toLowerCase();
+      const st = (stRaw === 'pass' || stRaw === 'warn' || stRaw === 'fail' || stRaw === 'skip') ? stRaw : 'skip';
+      const stBadgeMap = {
+        pass: { cls: 'badge--success', label: 'Đạt' },
+        warn: { cls: 'badge--warning', label: 'Cảnh báo' },
+        fail: { cls: 'badge--danger', label: 'Lỗi' },
+        skip: { cls: 'badge--neutral', label: 'Bỏ qua' },
+      };
+      const stMeta = stBadgeMap[st];
+      const httpCode = Number(step.http_status) || 0;
+      const durMs = Number(step.duration_ms) || 0;
+      const ttfbMs = Number(step.ttfb_ms) || 0;
+      const bytesRead = Number(step.bytes_read) || 0;
+      const isStreamStep = step.id === 'stream_mp3' || step.id === 'proxy_mp3';
+
+      const metrics = [];
+      if (httpCode > 0) {
+        const httpCls = httpCode >= 400 ? 'r1-metric--danger' : httpCode >= 300 ? 'r1-metric--warn' : '';
+        metrics.push(`<span class="r1-metric mono ${httpCls}">HTTP ${httpCode}</span>`);
+      }
+      if (st !== 'skip' || durMs > 0) {
+        metrics.push(`<span class="r1-metric mono ${latencyTone(durMs)}">${durMs} ms</span>`);
+      }
+      if (isStreamStep && ttfbMs > 0) {
+        metrics.push(`<span class="r1-metric mono ${latencyTone(ttfbMs)}">TTFB ${ttfbMs} ms</span>`);
+      }
+      if (bytesRead > 0) {
+        metrics.push(`<span class="r1-metric mono">${escapeHtml(formatBytes(bytesRead))}</span>`);
+      }
+
+      const detailHtml = step.detail
+        ? `<div class="r1-step-detail">${escapeHtml(step.detail)}</div>`
+        : '';
+      const hintHtml = step.hint
+        ? `<div class="r1-step-hint"><strong>Gợi ý:</strong> ${escapeHtml(step.hint)}</div>`
+        : '';
+
+      return `
+        <div class="r1-step-row r1-step-row--${st}">
+          <div class="r1-step-head">
+            <div class="r1-step-title-group">
+              <span class="badge ${stMeta.cls}">${stMeta.label}</span>
+              <span class="r1-step-name">${escapeHtml(step.name || step.id || 'Bước kiểm thử')}</span>
+              ${step.endpoint ? `<code class="r1-endpoint mono">${escapeHtml(step.endpoint)}</code>` : ''}
+            </div>
+            <div class="r1-step-metrics">${metrics.join('')}</div>
+          </div>
+          ${detailHtml}
+          ${hintHtml}
+        </div>
+      `;
+    }).join('');
+
+    const urlRowHtml = testedUrl ? `
+      <div class="r1-summary-url">
+        <span class="muted small">URL:</span>
+        <code class="mono">${escapeHtml(testedUrl)}</code>
+        <button type="button" class="btn btn--ghost btn--sm" data-copy-url="${escapeHtml(testedUrl)}">Sao chép</button>
+      </div>
+    ` : '';
+
+    const videoMetaHtml = (videoTitle || videoId) ? `
+      <div class="r1-summary-meta">
+        <span>Bài kiểm thử: <strong>${escapeHtml(videoTitle || videoId)}</strong>${videoTitle && videoId ? ` <code class="mono">${escapeHtml(videoId)}</code>` : ''}</span>
+      </div>
+    ` : '';
+
+    box.className = 'r1-selftest-result';
+    box.innerHTML = `
+      <div class="r1-summary-banner r1-summary-banner--${overall}">
+        <div class="r1-summary-top">
+          <div class="r1-summary-title-row">
+            <span class="badge ${overallBadgeClass}">${overallLabel}</span>
+            ${targetLabel ? `<strong class="r1-summary-target">${escapeHtml(targetLabel)}</strong>` : ''}
+          </div>
+          <div class="r1-summary-timing mono">
+            Tổng: <strong>${totalMs} ms</strong> · Ngưỡng R1: ${timeoutMs} ms
+          </div>
+        </div>
+        ${summaryText ? `<p class="r1-summary-text">${escapeHtml(summaryText)}</p>` : ''}
+        ${urlRowHtml}
+        ${videoMetaHtml}
+      </div>
+      <div class="r1-step-list">${stepsHtml}</div>
+    `;
+  }
+
+  async function runR1SelfTest() {
+    if (state.r1SelfTestRunning) return;
+    const btn = $('btn-r1-selftest');
+    const resultBox = $('r1-selftest-result');
+    const targetRaw = ($('r1-test-target') && $('r1-test-target').value) || 'lan';
+    const query = (($('r1-test-query') && $('r1-test-query').value) || '').trim() || 'nhạc trẻ';
+    const includeProxy = Boolean($('r1-test-proxy') && $('r1-test-proxy').checked);
+
+    let target = 'lan';
+    let keyId = '';
+    if (targetRaw === 'global_key') {
+      target = 'global_key';
+    } else if (targetRaw.startsWith('device_key:')) {
+      target = 'device_key';
+      keyId = targetRaw.slice('device_key:'.length);
+    }
+
+    state.r1SelfTestRunning = true;
+    setButtonLoading(btn, true, 'Đang kiểm thử...');
+    if (resultBox) {
+      resultBox.className = 'r1-selftest-result';
+      resultBox.innerHTML = `
+        <div class="r1-loading-box" role="status">
+          <span class="spinner spinner--sm" aria-hidden="true"></span>
+          <span>Đang giả lập Loa R1 kiểm tra 5 bước API...</span>
+        </div>
+      `;
+    }
+
+    try {
+      const report = await apiJson('/api/admin/devices/selftest', {
+        method: 'POST',
+        body: {
+          target,
+          key_id: keyId,
+          query,
+          include_proxy: includeProxy,
+        },
+      });
+      renderR1SelfTestResult(report);
+      if (report && report.overall === 'pass') {
+        showToast('Kiểm thử Loa R1 đạt tất cả các bước!', 'success');
+      } else if (report && report.overall === 'warn') {
+        showToast('Kiểm thử hoàn tất có cảnh báo độ trễ.', 'warning');
+      } else {
+        showToast('Kiểm thử phát hiện lỗi tương thích Loa R1.', 'error');
+      }
+    } catch (err) {
+      const errMsg = err && err.status === 409
+        ? 'Đang có một phiên kiểm thử khác chạy, vui lòng chờ hoàn tất rồi thử lại.'
+        : (err && err.message) || 'Không thể chạy kiểm thử Loa R1.';
+      if (resultBox) {
+        resultBox.className = 'r1-selftest-result';
+        resultBox.innerHTML = `
+          <div class="r1-summary-banner r1-summary-banner--fail" role="alert">
+            <div class="r1-summary-top">
+              <div class="r1-summary-title-row">
+                <span class="badge badge--danger">LỖI KIỂM THỬ</span>
+                <strong class="r1-summary-target">${err && err.status === 409 ? 'Hệ thống đang bận' : 'Không hoàn thành kiểm thử'}</strong>
+              </div>
+            </div>
+            <p class="r1-summary-text">${escapeHtml(errMsg)}</p>
+          </div>
+        `;
+      }
+      showToast(errMsg, err && err.status === 409 ? 'warning' : 'error');
+    } finally {
+      state.r1SelfTestRunning = false;
+      setButtonLoading(btn, false);
+    }
+  }
+
   function renderDevices(data) {
     const activeCount = Number(data.active_clients) || 0;
     const pendingCount = Number(data.pending_count) || 0;
@@ -2934,6 +3153,7 @@
               <div class="dev-item-title-row">
                 <span class="dev-item-title">${escapeHtml(c.name || c.ip)}</span>
                 <span class="badge badge--neutral mono">${escapeHtml(c.ip)}</span>
+                ${(c.is_r1 || isR1UserAgent(c.user_agent)) ? '<span class="badge badge--r1">Loa R1</span>' : ''}
                 <span class="badge badge--warning">Chờ duyệt</span>
               </div>
               <div class="dev-item-meta">
@@ -3034,6 +3254,7 @@
                 <div class="dev-item-title-row">
                   <span class="dev-item-title">${escapeHtml(displayTitle)}</span>
                   <span class="badge badge--neutral mono">${escapeHtml(c.ip)}</span>
+                  ${(c.is_r1 || isR1UserAgent(c.user_agent)) ? '<span class="badge badge--r1">Loa R1</span>' : ''}
                   ${c.device_name ? `<span class="badge badge--accent">Khóa: ${escapeHtml(c.device_name)}</span>` : ''}
                   ${statusBadge}
                 </div>
@@ -3057,6 +3278,8 @@
           </div>`;
       }).join('');
     }
+
+    populateR1TestTargets(data);
   }
 
   function openEditKeyModal(id) {
@@ -3090,6 +3313,24 @@
 
   function bindDevices() {
     $('btn-devices-refresh').addEventListener('click', () => loadDevices());
+
+    const selftestForm = $('r1-selftest-form');
+    if (selftestForm) {
+      selftestForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        runR1SelfTest();
+      });
+    }
+
+    const selftestResult = $('r1-selftest-result');
+    if (selftestResult) {
+      selftestResult.addEventListener('click', async (e) => {
+        const copyBtn = e.target.closest('[data-copy-url]');
+        if (!copyBtn) return;
+        const ok = await copyToClipboard(copyBtn.dataset.copyUrl || '');
+        showToast(ok ? 'Đã sao chép URL kiểm thử!' : 'Không thể sao chép tự động.', ok ? 'success' : 'warning');
+      });
+    }
 
     $('dev-require-approval').addEventListener('change', async (e) => {
       const enabled = e.target.checked;

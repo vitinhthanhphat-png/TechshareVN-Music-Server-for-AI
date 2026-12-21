@@ -26,6 +26,11 @@ const (
 	flushInterval     = 30 * time.Second
 )
 
+// IsPhicommR1UA reports whether a User-Agent header matches the Phicomm Loa R1 client ("R1/...").
+func IsPhicommR1UA(ua string) bool {
+	return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(ua)), "R1/")
+}
+
 // ClientRecord tracks a connecting IP address (LAN or Internet) and its activity.
 type ClientRecord struct {
 	IP            string `json:"ip"`
@@ -34,6 +39,7 @@ type ClientRecord struct {
 	Approved      bool   `json:"approved"`
 	Pending       bool   `json:"pending"`
 	UserAgent     string `json:"user_agent"`
+	IsR1          bool   `json:"is_r1"`
 	DeviceID      string `json:"device_id"`
 	DeviceName    string `json:"device_name"`
 	LastTrack     string `json:"last_track"`
@@ -216,6 +222,22 @@ func (m *Manager) MatchKey(candidate string) (*DeviceKey, bool) {
 		return nil, false
 	}
 	return matched, true
+}
+
+// GetKey returns a safe copy of a device key by ID.
+func (m *Manager) GetKey(id string) (*DeviceKey, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	dk, ok := m.keys[id]
+	if !ok {
+		return nil, false
+	}
+	cp := *dk
+	return &cp, true
 }
 
 // IsIPBlocked reports whether the given IP address is currently blocked.
@@ -431,6 +453,7 @@ func (m *Manager) Snapshot() ([]ClientRecord, []DeviceKey, int, int, int) {
 	blockedCount := 0
 	for _, c := range m.clients {
 		cp := *c
+		cp.IsR1 = IsPhicommR1UA(cp.UserAgent)
 		clients = append(clients, cp)
 		if c.ActiveStreams > 0 {
 			activeClients++
@@ -509,7 +532,9 @@ func (m *Manager) UpdateClient(ip string, name *string, blocked *bool, approved 
 	if err := m.saveLocked(); err != nil {
 		return ClientRecord{}, err
 	}
-	return *c, nil
+	cp := *c
+	cp.IsR1 = IsPhicommR1UA(cp.UserAgent)
+	return cp, nil
 }
 
 // DeleteClient removes a client IP record.
