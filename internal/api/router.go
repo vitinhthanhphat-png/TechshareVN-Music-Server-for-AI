@@ -269,10 +269,8 @@ func (s *Server) public(next http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 			return
 		}
-		if !hasKey && !isAdmin && cfg.RequireDeviceApproval && !isLoopbackHealth && !s.devMgr.IsIPApproved(clientIP) {
-			if !isSelfTest {
-				s.devMgr.RecordAttempt(clientIP, r.UserAgent(), r.URL.Path, requestDetail(r), true)
-			}
+		if !hasKey && !isAdmin && !isSelfTest && cfg.RequireDeviceApproval && !isLoopbackHealth && !s.devMgr.IsIPApproved(clientIP) {
+			s.devMgr.RecordAttempt(clientIP, r.UserAgent(), r.URL.Path, requestDetail(r), true)
 			s.log.Warn("pending approval: IP %s on %s", clientIP, r.URL.Path)
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "device pending approval"})
 			return

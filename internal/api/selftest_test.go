@@ -174,3 +174,63 @@ func TestSelfTestDisabledKeyAndRequireKeyOnLAN(t *testing.T) {
 		t.Fatalf("case (d): expected 404, got %d", recD.Code)
 	}
 }
+
+func TestSelfTestApprovalModeLoopbackOnly(t *testing.T) {
+	srv, store, devMgr := newSelfTestFixture(t)
+	if err := store.Update(func(s *config.Settings) error {
+		s.RequireDeviceApproval = true
+		s.RequireKeyOnLAN = false
+		return nil
+	}); err != nil {
+		t.Fatalf("store.Update: %v", err)
+	}
+
+	h := srv.public(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// 1. LAN IP without approval -> 403 device pending approval, recorded as pending.
+	req1 := httptest.NewRequest(http.MethodGet, "/search?q=test", nil)
+	req1.RemoteAddr = "192.168.50.50:12345"
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusForbidden || !strings.Contains(rec1.Body.String(), "device pending approval") {
+		t.Fatalf("case 1: expected 403 device pending approval, got %d (%s)", rec1.Code, rec1.Body.String())
+	}
+	clients, _, _, _, _ := devMgr.Snapshot()
+	foundPending := false
+	for _, c := range clients {
+		if c.IP == "192.168.50.50" && c.Pending {
+			foundPending = true
+		}
+	}
+	if !foundPending {
+		t.Fatalf("case 1: expected 192.168.50.50 recorded as pending, got %+v", clients)
+	}
+
+	// 2. Non-loopback IP spoofing X-Internal-SelfTest token -> still 403.
+	req2 := httptest.NewRequest(http.MethodGet, "/search?q=test", nil)
+	req2.RemoteAddr = "192.168.50.51:12345"
+	req2.Header.Set("X-Internal-SelfTest", srv.selfTestToken)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("case 2: expected 403 for non-loopback spoof attempt, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+
+	// 3. Loopback IP with valid X-Internal-SelfTest token -> 200 and not recorded in clients.
+	req3 := httptest.NewRequest(http.MethodGet, "/search?q=test", nil)
+	req3.RemoteAddr = "127.0.0.1:12345"
+	req3.Header.Set("X-Internal-SelfTest", srv.selfTestToken)
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("case 3: expected 200 for loopback self-test, got %d (%s)", rec3.Code, rec3.Body.String())
+	}
+	clients, _, _, _, _ = devMgr.Snapshot()
+	for _, c := range clients {
+		if c.IP == "127.0.0.1" {
+			t.Fatalf("case 3: expected 127.0.0.1 not recorded in clients, got %+v", clients)
+		}
+	}
+}

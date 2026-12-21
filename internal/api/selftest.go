@@ -157,6 +157,9 @@ func (s *Server) handleAdminDevicesSelfTest(w http.ResponseWriter, r *http.Reque
 
 	// 1. Health check
 	healthStep := s.probeR1Health(overallCtx, client, baseURL)
+	if target == "lan" && cfg.RequireDeviceApproval && healthStep.Status == "pass" {
+		healthStep.Detail += " · Chế độ duyệt IP đang bật (Self-Test giả lập loa LAN đã duyệt)"
+	}
 	steps = append(steps, healthStep)
 
 	// 2. Search (n=1, R1 User-Agent, identity encoding, 512 KB cap)
