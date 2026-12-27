@@ -38,7 +38,7 @@ ARG APP_VERSION=1.2.4
 LABEL org.opencontainers.image.title="TechshareVN - Music Server for AI" \
       org.opencontainers.image.description="Self-hosted music & YouTube streaming server for Phicomm R1 / Xiaozhi AI speakers" \
       org.opencontainers.image.version="${APP_VERSION}" \
-      org.opencontainers.image.licenses="Unlicense" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
       org.opencontainers.image.source="https://github.com/vitinhthanhphat-png/TechshareVN-Music-Server-for-AI"
 
 ENV DEBIAN_FRONTEND=noninteractive \

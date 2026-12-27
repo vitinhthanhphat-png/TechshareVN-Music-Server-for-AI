@@ -5,7 +5,7 @@
 
 # Documentation & compose files
 *.md
-UNLICENSE
+LICENSE
 Dockerfile
 docker-compose*.yml
 

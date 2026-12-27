@@ -1,12 +1,12 @@
 # TechshareVN - Music Server for AI
 
-[![License: Unlicense](https://img.shields.io/badge/license-Unlicense-blue.svg)](./UNLICENSE)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](./LICENSE)
 [![Docker Multi-Arch](https://img.shields.io/badge/docker-linux%2Famd64%20%7C%20linux%2Farm64-2496ED.svg)](#khởi-chạy-nhanh-bằng-docker-compose)
 [![Go 1.23](https://img.shields.io/badge/Go-1.23-00ADD8.svg)](https://go.dev/)
 
 Máy chủ phát nhạc và streaming YouTube tự host (self-hosted) gọn nhẹ, hiệu năng cao, thiết kế riêng cho **loa thông minh Phicomm R1**, **loa AI Xiaozhi**, và các trợ lý AI tương thích.
 
-Phát hành hoàn toàn miễn phí vào phạm vi công cộng theo giấy phép **[The Unlicense](./UNLICENSE)** (tương tự `yt-dlp`).
+Phát hành mã nguồn mở theo giấy phép **[GNU AGPL-3.0](./LICENSE)** — miễn phí cho cá nhân tự host trên NAS/Docker.
 
 ---
 
@@ -200,4 +200,9 @@ Workflow `.github/workflows/release.yml` tự động chạy khi đẩy tag `v*.
 
 ## Giấy phép
 
-Dự án này được phát hành theo giấy phép **[The Unlicense](./UNLICENSE)** (Public Domain). Bạn có thể tự do sử dụng, chỉnh sửa, phân phối và tích hợp cho mục đích cá nhân lẫn thương mại.
+Copyright © 2026 **TechshareVN**.
+
+Dự án này được phát hành theo giấy phép **[GNU Affero General Public License v3.0 (AGPL-3.0-or-later)](./LICENSE)**:
+- Miễn phí cho cá nhân, gia đình và cộng đồng tự triển khai (self-host) trên PC, NAS, Raspberry Pi hoặc VPS.
+- Mọi tổ chức/cá nhân chỉnh sửa mã nguồn và vận hành thành dịch vụ mạng (SaaS / máy chủ công cộng) cho người dùng khác **bắt buộc phải công khai lại toàn bộ mã nguồn đã sửa đổi** theo cùng giấy phép AGPL-3.0.
+- Các đơn vị có nhu cầu tích hợp mã đóng hoặc cấp phép thương mại riêng (*Commercial / Dual License*), vui lòng liên hệ **TechshareVN**.
