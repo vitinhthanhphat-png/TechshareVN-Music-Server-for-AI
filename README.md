@@ -145,14 +145,22 @@ server {
 | `/health` | `GET` | Kiểm tra trạng thái hoạt động (dùng cho Docker healthcheck & monitoring). |
 | `/search` | `GET` | Tìm kiếm bài hát / video (tham số truy vấn theo từ khóa). |
 | `/related` | `GET` | Lấy danh sách bài hát liên quan / đề xuất phát tiếp. |
-| `/stream_pcm` | `GET` | Tìm kiếm theo `song`/`artist` và trả về JSON (`title`, `artist`, `id`, `audio_url`, `lyric_url`) tương thích loa Xiaozhi. |
+| `/stream_pcm` | `GET` | Tìm kiếm theo `song`/`artist` và trả về JSON (`title`, `artist`, `id`, `audio_url`, `lan_audio_url`, `public_audio_url`, `lyric_url`) tương thích loa Xiaozhi & Phicomm R1. |
 | `/stream.mp3` | `GET` | Phát luồng âm thanh định dạng MP3 (phù hợp Phicomm R1 / Xiaozhi). |
 | `/proxy.mp3` | `GET` | Proxy và chuyển tiếp luồng âm thanh MP3 từ nguồn bên ngoài. |
 | `/stream.mp4` | `GET` | Phát luồng video MP4 (`360p` / `480p` / `720p`) cho trình phát web. |
+| `/video_play` | `GET` | Tìm video theo `q` (ưu tiên kho offline nếu `prefer_local=1`), trả về JSON gồm `video_url`, `lan_video_url`, `public_video_url`, `audio_url`, `lan_audio_url`, `public_audio_url`. |
+| `/stream.mjpeg` | `GET` | Phát luồng MJPEG (`multipart/x-mixed-replace`) từ YouTube (`id`) hoặc kho offline (`f`). Tham số tự giới hạn: `w` (`120..480`, mặc định `288`), `h` (`90..320`, mặc định `192`), `fps` (`2..15`, mặc định `10`), `q` (`4..20`, mặc định `8`). |
+| `/videos/search` | `GET` | Tìm kiếm gộp video trong kho offline và YouTube (`q`, `n` giới hạn `1..20`, mặc định `5`). |
+| `/videos/audio.mp3` | `GET` | Trích xuất và phát luồng âm thanh MP3 (`24kHz`, mono, `96kbps`) từ video offline (`f`). |
 | `/library` | `GET` | Liệt kê danh sách nhạc nội bộ trong `/data/music`. |
-| `/library/find` | `GET` | Tìm kiếm nhanh bài hát trong thư viện nhạc nội bộ. |
+| `/library/find` | `GET` | Tìm kiếm nhanh bài hát trong thư viện nhạc nội bộ (có thêm `lan_audio_url`, `public_audio_url`). |
 | `/library/stream` | `GET` | Phát trực tiếp một file nhạc trong thư viện nội bộ. |
 | `/radio` | `GET` | Phát luồng radio / phát liên tục danh sách kênh được cấu hình. |
+
+#### Chữ ký luồng ngắn hạn (`?st=<unix_exp>.<hmac>`) cho truy cập từ xa (v1.3.0+)
+
+Khi cấu hình `PUBLIC_URL` (hoặc truy cập qua HTTPS reverse proxy), các trường `public_audio_url` và `public_video_url` được ký HMAC-SHA256 ngắn hạn (TTL `2 giờ`, ràng buộc chặt với `path` + `id`/`f`/`url`) thay vì nhúng `/k/<bridge_key>` vào URL công khai. Token `?st=` **chỉ** có hiệu lực trên 5 endpoint stream (`/stream.mp3`, `/proxy.mp3`, `/stream.mjpeg`, `/library/stream`, `/videos/audio.mp3`), vẫn tuân thủ danh sách chặn IP (`IsIPBlocked`), và **không** có quyền truy cập `/admin`, `/search`, `/stream_pcm`, `/video_play`, `/videos/search` hay `/api/*`.
 
 ---
 
@@ -165,6 +173,8 @@ server {
 | `MUSIC_DIR` | `/data/music` | Thư mục thư viện nhạc nội bộ (`MP3`, `FLAC`, `M4A`). |
 | `GITHUB_REPO` | `vitinhthanhphat-png/TechshareVN-Music-Server-for-AI` | Repo GitHub dùng để kiểm tra và tải bản cập nhật tự động. |
 | `MAX_STREAMS` | `6` | Số luồng streaming tối đa đồng thời. |
+| `LAN_URL` | *(tùy chọn)* | Cố định địa chỉ LAN trả về cho thiết bị (ví dụ `http://192.168.1.50:8765`). |
+| `PUBLIC_URL` | *(tùy chọn)* | Địa chỉ Public HTTPS (Cloudflare Tunnel / Domain, ví dụ `https://music.example.com`) để cấp URL có chữ ký `?st=` cho thiết bị ngoài mạng LAN. |
 | `ADMIN_PASSWORD` | *(tùy chọn)* | Mật khẩu khởi tạo cho trang quản trị `/admin`. |
 
 ---

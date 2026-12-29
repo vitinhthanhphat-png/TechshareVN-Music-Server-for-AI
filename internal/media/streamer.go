@@ -1,6 +1,7 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1242,4 +1243,484 @@ func CheckFFmpeg(ffmpegBin string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	return exec.CommandContext(ctx, ffmpegBin, "-version").Run() == nil
+}
+
+// ClampMJPEGParams enforces safe dimensions, frame rate, and JPEG quality bounds.
+func ClampMJPEGParams(width, height, fps, quality int) (int, int, int, int) {
+	if width < 120 {
+		if width == 0 {
+			width = 288
+		} else {
+			width = 120
+		}
+	} else if width > 480 {
+		width = 480
+	}
+	if height < 90 {
+		if height == 0 {
+			height = 192
+		} else {
+			height = 90
+		}
+	} else if height > 320 {
+		height = 320
+	}
+	if fps < 2 {
+		if fps == 0 {
+			fps = 10
+		} else {
+			fps = 2
+		}
+	} else if fps > 15 {
+		fps = 15
+	}
+	if quality < 4 {
+		if quality == 0 {
+			quality = 8
+		} else {
+			quality = 4
+		}
+	} else if quality > 20 {
+		quality = 20
+	}
+	return width, height, fps, quality
+}
+
+var (
+	jpegSOI = []byte{0xFF, 0xD8}
+	jpegEOI = []byte{0xFF, 0xD9}
+)
+
+const maxMJPEGFrameBuf = 2 * 1024 * 1024 // 2 MB cap prevents runaway memory usage
+
+// StreamMJPEG transcodes a local video file or YouTube video into a multipart/x-mixed-replace MJPEG stream.
+func (s *Streamer) StreamMJPEG(w http.ResponseWriter, r *http.Request, vid, localFilePath string, width, height, fps, quality int) error {
+	width, height, fps, quality = ClampMJPEGParams(width, height, fps, quality)
+	if localFilePath == "" && !security.ValidYouTubeID(vid) {
+		return errors.New("invalid YouTube video id")
+	}
+	if s.ffmpegBin == "" {
+		return errors.New("ffmpeg not available")
+	}
+	release, ok := s.tryAcquire()
+	if !ok {
+		return ErrBusy
+	}
+	defer release()
+
+	vf := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,fps=%d", width, height, width, height, fps)
+
+	if localFilePath != "" {
+		args := []string{
+			"-hide_banner", "-loglevel", "error",
+			"-re",
+			"-i", localFilePath,
+			"-vf", vf,
+			"-q:v", strconv.Itoa(quality),
+			"-an",
+			"-f", "image2pipe",
+			"-vcodec", "mjpeg",
+			"pipe:1",
+		}
+		stderrBuf := &limitedBuffer{max: 4096}
+		cmd := exec.CommandContext(r.Context(), s.ffmpegBin, args...)
+		cmd.Stderr = stderrBuf
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			return err
+		}
+		if err := cmd.Start(); err != nil {
+			_ = stdout.Close()
+			return err
+		}
+		defer func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = cmd.Wait()
+		}()
+
+		wroteAny, streamErr := writeMJPEGMultipart(w, r, stdout)
+		if !wroteAny {
+			if r.Context().Err() != nil {
+				return r.Context().Err()
+			}
+			if msg := stderrBuf.Summary(); msg != "" {
+				return fmt.Errorf("local mjpeg returned no frames (%s)", msg)
+			}
+			if streamErr != nil {
+				return streamErr
+			}
+			return errors.New("local mjpeg returned no frames")
+		}
+		if s.log != nil {
+			s.log.Info("stream mjpeg (local %dx%d@%dfps q=%d): %s", width, height, fps, quality, localFilePath)
+		}
+		return nil
+	}
+
+	// YouTube MJPEG: try resolved URL first (faster, cached), fallback to yt-dlp pipe.
+	if s.ytdlp != nil {
+		if res, err := s.ytdlp.ResolveVideo(r.Context(), vid, "360"); err == nil {
+			srcURL := res.URL
+			if srcURL == "" {
+				srcURL = res.VideoURL
+			}
+			if srcURL != "" && security.ValidateExternalURL(srcURL) == nil {
+				if !isHLSStream(srcURL, res.Protocol) {
+					if safeURL, redirErr := s.resolveSafeRedirects(r.Context(), srcURL); redirErr == nil && safeURL != "" {
+						srcURL = safeURL
+					}
+				}
+				if security.ValidateExternalURL(srcURL) == nil {
+					wroteAny, directErr := s.streamMJPEGFromURL(w, r, srcURL, res.Protocol, res.HTTPHeaders, vf, width, height, fps, quality, res.Title)
+					if wroteAny || r.Context().Err() != nil {
+						return r.Context().Err()
+					}
+					if directErr != nil && s.log != nil {
+						s.log.Warn("direct mjpeg failed for %s: %v", vid, directErr)
+					}
+				}
+			}
+		} else if r.Context().Err() != nil {
+			return r.Context().Err()
+		}
+	}
+
+	return s.streamMJPEGViaYtDlpPipe(w, r, vid, vf, width, height, fps, quality)
+}
+
+func (s *Streamer) streamMJPEGFromURL(w http.ResponseWriter, r *http.Request, srcURL, proto string, headers map[string]string, vf string, width, height, fps, quality int, title string) (bool, error) {
+	args := []string{
+		"-hide_banner", "-loglevel", "error",
+		"-protocol_whitelist", "http,https,tcp,tls,crypto,data,hls",
+		"-fflags", "+nobuffer",
+		"-probesize", "524288",
+		"-analyzeduration", "1000000",
+	}
+	args = append(args, netOpts(srcURL, proto, headers)...)
+	args = append(args,
+		"-re",
+		"-i", srcURL,
+		"-vf", vf,
+		"-q:v", strconv.Itoa(quality),
+		"-an",
+		"-f", "image2pipe",
+		"-vcodec", "mjpeg",
+		"pipe:1",
+	)
+
+	stderrBuf := &limitedBuffer{max: 4096}
+	cmd := exec.CommandContext(r.Context(), s.ffmpegBin, args...)
+	cmd.Stderr = stderrBuf
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return false, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdout.Close()
+		return false, err
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	if s.log != nil {
+		s.log.Info("stream mjpeg (youtube %dx%d@%dfps q=%d): %s", width, height, fps, quality, title)
+	}
+	wroteAny, streamErr := writeMJPEGMultipart(w, r, stdout)
+	if !wroteAny {
+		if msg := stderrBuf.Summary(); msg != "" {
+			return false, errors.New(msg)
+		}
+		return false, streamErr
+	}
+	return true, nil
+}
+
+func (s *Streamer) streamMJPEGViaYtDlpPipe(w http.ResponseWriter, r *http.Request, vid, vf string, width, height, fps, quality int) error {
+	if s.ytdlp == nil {
+		return errors.New("yt-dlp manager not available")
+	}
+	pyBin := s.ytdlp.PythonBin()
+	if pyBin == "" {
+		return errors.New("python binary not available")
+	}
+	cookieTmp, cleanupCookie := snapshotCookieTemp(s.ytdlp.CookiesPath())
+	defer cleanupCookie()
+
+	ytArgs := buildYtDlpPipeArgs("best[height<=360]/bestvideo[height<=360]/best", vid, cookieTmp)
+	ytErrBuf := &limitedBuffer{max: 4096}
+	ytCmd := exec.CommandContext(r.Context(), pyBin, ytArgs...)
+	ytCmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+s.ytdlp.XDGConfigHome())
+	ytCmd.Stderr = ytErrBuf
+	ytOut, err := ytCmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+
+	ffArgs := []string{
+		"-hide_banner", "-loglevel", "error",
+		"-i", "pipe:0",
+		"-vf", vf,
+		"-q:v", strconv.Itoa(quality),
+		"-an",
+		"-f", "image2pipe",
+		"-vcodec", "mjpeg",
+		"pipe:1",
+	}
+	ffErrBuf := &limitedBuffer{max: 4096}
+	ffCmd := exec.CommandContext(r.Context(), s.ffmpegBin, ffArgs...)
+	ffCmd.Stdin = ytOut
+	ffCmd.Stderr = ffErrBuf
+	ffOut, err := ffCmd.StdoutPipe()
+	if err != nil {
+		_ = ytOut.Close()
+		return err
+	}
+
+	if err := ytCmd.Start(); err != nil {
+		_ = ytOut.Close()
+		_ = ffOut.Close()
+		return err
+	}
+	if err := ffCmd.Start(); err != nil {
+		_ = ytCmd.Process.Kill()
+		_ = ytCmd.Wait()
+		_ = ffOut.Close()
+		return err
+	}
+	_ = ytOut.Close()
+
+	cleaned := false
+	cleanupProcs := func(graceWait bool) {
+		if cleaned {
+			return
+		}
+		cleaned = true
+		if ffCmd.Process != nil {
+			_ = ffCmd.Process.Kill()
+		}
+		_ = ffCmd.Wait()
+		if graceWait {
+			waitDone := make(chan struct{}, 1)
+			go func() {
+				_ = ytCmd.Wait()
+				waitDone <- struct{}{}
+			}()
+			select {
+			case <-waitDone:
+			case <-time.After(2 * time.Second):
+				if ytCmd.Process != nil {
+					_ = ytCmd.Process.Kill()
+				}
+				<-waitDone
+			}
+		} else {
+			if ytCmd.Process != nil {
+				_ = ytCmd.Process.Kill()
+			}
+			_ = ytCmd.Wait()
+		}
+	}
+	defer cleanupProcs(false)
+
+	if s.log != nil {
+		s.log.Info("stream mjpeg (yt-dlp pipe %dx%d@%dfps q=%d): %s", width, height, fps, quality, vid)
+	}
+	wroteAny, streamErr := writeMJPEGMultipart(w, r, ffOut)
+	if !wroteAny {
+		cleanupProcs(true)
+		ytMsg := ytErrBuf.Summary()
+		ffMsg := ffErrBuf.Summary()
+		if r.Context().Err() != nil && ytMsg == "" && ffMsg == "" {
+			return r.Context().Err()
+		}
+		if ytMsg != "" && ffMsg != "" {
+			return fmt.Errorf("yt-dlp: %s | ffmpeg: %s", ytMsg, ffMsg)
+		}
+		if ytMsg != "" {
+			return errors.New("yt-dlp: " + ytMsg)
+		}
+		if ffMsg != "" {
+			return errors.New("ffmpeg: " + ffMsg)
+		}
+		if streamErr != nil {
+			return streamErr
+		}
+		return errors.New("mjpeg pipe returned no frames")
+	}
+	return nil
+}
+
+// writeMJPEGMultipart parses JPEG SOI (0xFF 0xD8)..EOI (0xFF 0xD9) frames from r
+// and writes multipart/x-mixed-replace parts, flushing immediately after each frame.
+func writeMJPEGMultipart(w http.ResponseWriter, r *http.Request, src io.Reader) (bool, error) {
+	flusher, _ := w.(http.Flusher)
+	readBuf := make([]byte, 32*1024)
+	var acc []byte
+	headersSent := false
+
+	sendFrame := func(frame []byte) error {
+		if !headersSent {
+			w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+			w.Header().Set("Cache-Control", "no-cache, no-store")
+			w.Header().Set("X-Accel-Buffering", "no")
+			w.Header().Set("Connection", "close")
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Headers", "*")
+			w.WriteHeader(http.StatusOK)
+			headersSent = true
+		}
+		hdr := fmt.Sprintf("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n", len(frame))
+		if _, err := io.WriteString(w, hdr); err != nil {
+			return err
+		}
+		if _, err := w.Write(frame); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(w, "\r\n"); err != nil {
+			return err
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return nil
+	}
+
+	for {
+		if r.Context().Err() != nil {
+			return headersSent, r.Context().Err()
+		}
+		n, readErr := src.Read(readBuf)
+		if n > 0 {
+			acc = append(acc, readBuf[:n]...)
+			for {
+				soi := bytes.Index(acc, jpegSOI)
+				if soi < 0 {
+					if len(acc) > 1 {
+						acc = acc[len(acc)-1:]
+					}
+					break
+				}
+				if soi > 0 {
+					acc = acc[soi:]
+				}
+				eoiRel := bytes.Index(acc[2:], jpegEOI)
+				if eoiRel < 0 {
+					if len(acc) > maxMJPEGFrameBuf {
+						acc = nil
+					}
+					break
+				}
+				frameEnd := 2 + eoiRel + 2
+				frame := acc[:frameEnd]
+				if err := sendFrame(frame); err != nil {
+					return headersSent, err
+				}
+				acc = acc[frameEnd:]
+			}
+			// Reclaim backing array periodically when buffer is empty.
+			if len(acc) == 0 && cap(acc) > 256*1024 {
+				acc = nil
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return headersSent, nil
+			}
+			return headersSent, readErr
+		}
+	}
+}
+
+// StreamVideoAudioMP3 extracts the audio track of an offline video file as mono 24kHz 96kbps MP3.
+func (s *Streamer) StreamVideoAudioMP3(w http.ResponseWriter, r *http.Request, localFilePath string) error {
+	if s.ffmpegBin == "" {
+		return errors.New("ffmpeg not available")
+	}
+	release, ok := s.tryAcquire()
+	if !ok {
+		return ErrBusy
+	}
+	defer release()
+
+	args := []string{
+		"-hide_banner", "-loglevel", "error",
+		"-i", localFilePath,
+		"-vn",
+		"-acodec", "libmp3lame",
+		"-b:a", "96k",
+		"-ar", "24000",
+		"-ac", "1",
+		"-f", "mp3",
+		"pipe:1",
+	}
+	stderrBuf := &limitedBuffer{max: 4096}
+	cmd := exec.CommandContext(r.Context(), s.ffmpegBin, args...)
+	cmd.Stderr = stderrBuf
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdout.Close()
+		return err
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	peek := make([]byte, 4096)
+	n, _ := readAtLeastOneChunk(stdout, peek)
+	if n == 0 {
+		if r.Context().Err() != nil {
+			return r.Context().Err()
+		}
+		if msg := stderrBuf.Summary(); msg != "" {
+			return fmt.Errorf("video audio stream returned no data (%s)", msg)
+		}
+		return errors.New("video audio stream returned no data")
+	}
+
+	if s.log != nil {
+		s.log.Info("stream video audio mp3: %s", localFilePath)
+	}
+	w.Header().Set("Content-Type", "audio/mpeg")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.Header().Set("Connection", "close")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Headers", "*")
+	w.WriteHeader(http.StatusOK)
+
+	flusher, _ := w.(http.Flusher)
+	if _, err := w.Write(peek[:n]); err != nil {
+		return nil
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	buf := make([]byte, 8192)
+	for {
+		rn, readErr := stdout.Read(buf)
+		if rn > 0 {
+			if _, writeErr := w.Write(buf[:rn]); writeErr != nil {
+				return nil
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			return nil
+		}
+	}
 }

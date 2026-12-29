@@ -2647,6 +2647,7 @@
     $('set-max-streams').value = Number(s.max_concurrent_streams) || 6;
     $('set-github-repo').value = s.github_repo || '';
     $('set-lan-url').value = s.lan_url || '';
+    $('set-public-url').value = s.public_url || '';
 
     state.customRadios = Array.isArray(s.custom_radios)
       ? s.custom_radios.map((r) => ({
@@ -2784,6 +2785,7 @@
             max_concurrent_streams: maxStreams,
             github_repo: $('set-github-repo').value.trim(),
             lan_url: $('set-lan-url').value.trim(),
+            public_url: $('set-public-url').value.trim(),
           },
         });
         renderSettings(updated);

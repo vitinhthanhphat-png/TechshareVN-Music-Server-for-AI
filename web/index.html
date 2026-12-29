@@ -1168,6 +1168,12 @@
               <p class="field-hint">Hữu ích khi chạy Docker bridge hoặc truy cập trang quản trị qua tên miền nhưng muốn giữ cố định link LAN để copy cho loa.</p>
             </div>
 
+            <div class="field mt-12">
+              <label for="set-public-url">Địa chỉ Public HTTPS (Cloudflare Tunnel / Domain — tùy chọn cho ESP32 khác mạng Wi-Fi)</label>
+              <input id="set-public-url" type="url" class="input mono" placeholder="https://music.example.com">
+              <p class="field-hint">Khi cấu hình, API sẽ trả thêm <code>public_audio_url</code> / <code>public_video_url</code> có chữ ký <code>?st=...</code> ngắn hạn (không lộ <code>bridge_key</code>) để thiết bị phát khi ra ngoài mạng LAN.</p>
+            </div>
+
             <button type="submit" class="btn btn--primary mt-12">Lưu cấu hình</button>
           </form>
         </div>

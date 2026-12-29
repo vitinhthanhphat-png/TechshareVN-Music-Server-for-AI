@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -171,6 +173,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/stream.mp3", s.public(s.handleStreamAudio))
 	s.mux.HandleFunc("/proxy.mp3", s.public(s.handleStreamAudio))
 	s.mux.HandleFunc("/stream.mp4", s.public(s.handleStreamVideo))
+	s.mux.HandleFunc("/video_play", s.public(s.handleVideoPlay))
+	s.mux.HandleFunc("/stream.mjpeg", s.public(s.handleStreamMJPEG))
+	s.mux.HandleFunc("/videos/search", s.public(s.handleVideosSearch))
+	s.mux.HandleFunc("/videos/audio.mp3", s.public(s.handleVideoAudioMP3))
 	s.mux.HandleFunc("/library", s.public(s.handleLibrarySearch))
 	s.mux.HandleFunc("/library/find", s.public(s.handleLibraryFind))
 	s.mux.HandleFunc("/library/stream", s.public(s.handleLibraryStream))
@@ -253,6 +259,7 @@ func (s *Server) public(next http.HandlerFunc) http.HandlerFunc {
 		isLoopbackHealth := r.URL.Path == "/health" && (clientIP == "127.0.0.1" || clientIP == "::1")
 		isAdmin := s.authMgr.IsAuthenticated(r)
 		hasKey, _ := r.Context().Value(ctxKeyHasKey).(bool)
+		hasValidStreamToken := s.hasValidStreamToken(r)
 		deviceID, _ := r.Context().Value(ctxKeyDeviceID).(string)
 		cfg := s.store.Get()
 
@@ -269,7 +276,7 @@ func (s *Server) public(next http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 			return
 		}
-		if !hasKey && !isAdmin && !isSelfTest && cfg.RequireDeviceApproval && !isLoopbackHealth && !s.devMgr.IsIPApproved(clientIP) {
+		if !hasKey && !hasValidStreamToken && !isAdmin && !isSelfTest && cfg.RequireDeviceApproval && !isLoopbackHealth && !s.devMgr.IsIPApproved(clientIP) {
 			s.devMgr.RecordAttempt(clientIP, r.UserAgent(), r.URL.Path, requestDetail(r), true)
 			s.log.Warn("pending approval: IP %s on %s", clientIP, r.URL.Path)
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "device pending approval"})
@@ -289,6 +296,10 @@ func (s *Server) public(next http.HandlerFunc) http.HandlerFunc {
 			case "/stream_pcm":
 				track := strings.TrimSpace(r.URL.Query().Get("song") + " " + r.URL.Query().Get("artist"))
 				s.devMgr.RecordActivity(clientIP, r.UserAgent(), deviceID, "voice", track)
+			case "/video_play":
+				s.devMgr.RecordActivity(clientIP, r.UserAgent(), deviceID, "video_play", strings.TrimSpace(r.URL.Query().Get("q")))
+			case "/videos/search":
+				s.devMgr.RecordActivity(clientIP, r.UserAgent(), deviceID, "video_search", strings.TrimSpace(r.URL.Query().Get("q")))
 			}
 		}
 		next(w, r)
@@ -312,6 +323,9 @@ func (s *Server) isInternalSelfTest(r *http.Request) bool {
 
 func (s *Server) checkBridgeAccess(r *http.Request) bool {
 	if hasKey, _ := r.Context().Value(ctxKeyHasKey).(bool); hasKey {
+		return true
+	}
+	if s.hasValidStreamToken(r) {
 		return true
 	}
 	if s.authMgr.IsAuthenticated(r) {
@@ -412,34 +426,28 @@ func (s *Server) handleStreamPCM(w http.ResponseWriter, r *http.Request) {
 	song := strings.TrimSpace(r.URL.Query().Get("song") + " " + r.URL.Query().Get("artist"))
 	if song == "" {
 		writeJSON(w, http.StatusOK, map[string]string{
-			"title": "", "artist": "", "audio_url": "", "lyric_url": "",
+			"title": "", "artist": "", "audio_url": "", "lan_audio_url": "", "public_audio_url": "", "lyric_url": "",
 		})
 		return
 	}
 	res, err := s.ytdlpMgr.Search(r.Context(), song, 1)
 	if err != nil || len(res) == 0 {
 		writeJSON(w, http.StatusOK, map[string]string{
-			"title": song, "artist": "", "audio_url": "", "lyric_url": "",
+			"title": song, "artist": "", "audio_url": "", "lan_audio_url": "", "public_audio_url": "", "lyric_url": "",
 		})
 		return
 	}
 	item := res[0]
-	scheme := "http"
-	if auth.IsHTTPS(r) {
-		scheme = "https"
-	}
-	host := r.Host
-	if host == "" {
-		host = fmt.Sprintf("localhost:%d", s.port)
-	}
-	prefix, _ := r.Context().Value(ctxKeyPrefix).(string)
+	primaryURL, lanAudioURL, publicAudioURL := s.buildHybridStreamURLs(r, "/stream.mp3", "id="+url.QueryEscape(item.ID), item.ID)
 	s.log.Info("voice stream_pcm: %s -> %s", song, item.Title)
 	writeJSON(w, http.StatusOK, map[string]string{
-		"title":     item.Title,
-		"artist":    item.Channel,
-		"id":        item.ID,
-		"audio_url": fmt.Sprintf("%s://%s%s/stream.mp3?id=%s", scheme, host, prefix, url.QueryEscape(item.ID)),
-		"lyric_url": "",
+		"title":            item.Title,
+		"artist":           item.Channel,
+		"id":               item.ID,
+		"audio_url":        primaryURL,
+		"lan_audio_url":    lanAudioURL,
+		"public_audio_url": publicAudioURL,
+		"lyric_url":        "",
 	})
 }
 
@@ -535,18 +543,259 @@ func (s *Server) handleLibraryFind(w http.ResponseWriter, r *http.Request) {
 	res := s.lib.Search(q, 1)
 	if len(res) == 0 {
 		writeJSON(w, http.StatusOK, map[string]string{
-			"title": "", "artist": "", "audio_url": "", "lyric_url": "",
+			"title": "", "artist": "", "audio_url": "", "lan_audio_url": "", "public_audio_url": "", "lyric_url": "",
 		})
 		return
 	}
 	it := res[0]
+	rawQ := "f=" + url.QueryEscape(it.ID)
+	_, lanAudioURL, publicAudioURL := s.buildHybridStreamURLs(r, "/library/stream", rawQ, it.ID)
 	s.log.Info("library find: %s -> %s", q, it.ID)
 	writeJSON(w, http.StatusOK, map[string]string{
-		"title":     it.Title,
-		"artist":    it.Channel,
-		"lyric_url": "",
-		"audio_url": "/library/stream?f=" + url.QueryEscape(it.ID),
+		"title":            it.Title,
+		"artist":           it.Channel,
+		"lyric_url":        "",
+		"audio_url":        "/library/stream?" + rawQ,
+		"lan_audio_url":    lanAudioURL,
+		"public_audio_url": publicAudioURL,
 	})
+}
+
+type videoSearchItem struct {
+	ID      string `json:"id"`
+	Title   string `json:"title"`
+	Channel string `json:"channel"`
+	Source  string `json:"source"`
+}
+
+func parseMJPEGParams(q url.Values) (width, height, fps, quality int) {
+	width = parseClampedInt(q.Get("w"), 288, 120, 480)
+	height = parseClampedInt(q.Get("h"), 192, 90, 320)
+	fps = parseClampedInt(q.Get("fps"), 10, 2, 15)
+	quality = parseClampedInt(q.Get("q"), 8, 4, 20)
+	return width, height, fps, quality
+}
+
+func (s *Server) handleVideoPlay(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing q"})
+		return
+	}
+	preferLocal := r.URL.Query().Get("prefer_local") == "1" || strings.EqualFold(r.URL.Query().Get("prefer_local"), "true")
+	if preferLocal && s.videoLib != nil {
+		localList := s.videoLib.ListDetailed(q)
+		if len(localList.Items) > 0 {
+			it := localList.Items[0]
+			rel := it.ID
+			escaped := url.QueryEscape(rel)
+			channel := it.Artist
+			if channel == "" {
+				channel = "Offline Library"
+			}
+			videoPrimary, lanVideoURL, _ := s.buildHybridStreamURLs(r, "/stream.mjpeg", "f="+escaped+"&w=288&h=192&fps=10&q=8", rel)
+			_, _, pubVideoURL := s.buildHybridStreamURLs(r, "/stream.mjpeg", "f="+escaped+"&w=240&h=160&fps=8&q=11", rel)
+			audioPrimary, lanAudioURL, pubAudioURL := s.buildHybridStreamURLs(r, "/videos/audio.mp3", "f="+escaped, rel)
+			s.log.Info("video_play (local): %s -> %s", q, rel)
+			writeJSON(w, http.StatusOK, map[string]string{
+				"id":               rel,
+				"title":            it.Title,
+				"artist":           channel,
+				"source":           "local",
+				"video_url":        videoPrimary,
+				"lan_video_url":    lanVideoURL,
+				"public_video_url": pubVideoURL,
+				"audio_url":        audioPrimary,
+				"lan_audio_url":    lanAudioURL,
+				"public_audio_url": pubAudioURL,
+			})
+			return
+		}
+	}
+
+	if s.ytdlpMgr == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "yt-dlp unavailable"})
+		return
+	}
+	res, err := s.ytdlpMgr.Search(r.Context(), q, 1)
+	if err != nil {
+		s.log.Error("video_play search error: %v", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	if len(res) == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "video not found"})
+		return
+	}
+	item := res[0]
+	escaped := url.QueryEscape(item.ID)
+	videoPrimary, lanVideoURL, _ := s.buildHybridStreamURLs(r, "/stream.mjpeg", "id="+escaped+"&w=288&h=192&fps=10&q=8", item.ID)
+	_, _, pubVideoURL := s.buildHybridStreamURLs(r, "/stream.mjpeg", "id="+escaped+"&w=240&h=160&fps=8&q=11", item.ID)
+	audioPrimary, lanAudioURL, pubAudioURL := s.buildHybridStreamURLs(r, "/stream.mp3", "id="+escaped, item.ID)
+	s.log.Info("video_play (youtube): %s -> %s", q, item.Title)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"id":               item.ID,
+		"title":            item.Title,
+		"artist":           item.Channel,
+		"source":           "youtube",
+		"video_url":        videoPrimary,
+		"lan_video_url":    lanVideoURL,
+		"public_video_url": pubVideoURL,
+		"audio_url":        audioPrimary,
+		"lan_audio_url":    lanAudioURL,
+		"public_audio_url": pubAudioURL,
+	})
+}
+
+func (s *Server) handleStreamMJPEG(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	vid := strings.TrimSpace(q.Get("id"))
+	rel := strings.TrimSpace(q.Get("f"))
+	if vid == "" && rel == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing id or f"})
+		return
+	}
+	if vid != "" && rel != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "specify only one of id or f"})
+		return
+	}
+	localPath := ""
+	label := ""
+	if vid != "" {
+		if !security.ValidYouTubeID(vid) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad id"})
+			return
+		}
+		label = vid
+	} else {
+		if s.videoLib == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "video library unavailable"})
+			return
+		}
+		absPath, err := s.videoLib.SafePath(rel)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid video path"})
+			return
+		}
+		localPath = absPath
+		label = rel
+	}
+	if s.streamer == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "streamer unavailable"})
+		return
+	}
+	width, height, fps, jq := parseMJPEGParams(q)
+	deviceID, _ := r.Context().Value(ctxKeyDeviceID).(string)
+	if !s.isInternalSelfTest(r) {
+		release, status, errMsg := s.devMgr.BeginStream(auth.ClientIP(r), r.UserAgent(), deviceID, "mjpeg", label, s.authMgr.IsAuthenticated(r))
+		if status != 0 {
+			writeJSON(w, status, map[string]string{"error": errMsg})
+			return
+		}
+		defer release()
+	}
+	if err := s.streamer.StreamMJPEG(w, r, vid, localPath, width, height, fps, jq); err != nil {
+		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+			return
+		}
+		if errors.Is(err, media.ErrBusy) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+		if strings.Contains(err.Error(), "blocked") || strings.Contains(err.Error(), "invalid YouTube") {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.log.Error("stream mjpeg error: %v", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+	}
+}
+
+func (s *Server) handleVideosSearch(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	n := parseClampedInt(r.URL.Query().Get("n"), 5, 1, 20)
+	out := make([]videoSearchItem, 0, n)
+
+	if s.videoLib != nil {
+		localList := s.videoLib.ListDetailed(q)
+		for _, it := range localList.Items {
+			channel := it.Artist
+			if channel == "" {
+				channel = "Offline Library"
+			}
+			out = append(out, videoSearchItem{
+				ID:      it.ID,
+				Title:   it.Title,
+				Channel: channel,
+				Source:  "local",
+			})
+			if len(out) >= n {
+				break
+			}
+		}
+	}
+
+	if len(out) < n && q != "" && s.ytdlpMgr != nil {
+		ytItems, err := s.ytdlpMgr.Search(r.Context(), q, n-len(out))
+		if err != nil {
+			s.log.Warn("videos/search youtube error for %q: %v", q, err)
+		} else {
+			for _, it := range ytItems {
+				out = append(out, videoSearchItem{
+					ID:      it.ID,
+					Title:   it.Title,
+					Channel: it.Channel,
+					Source:  "youtube",
+				})
+				if len(out) >= n {
+					break
+				}
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleVideoAudioMP3(w http.ResponseWriter, r *http.Request) {
+	rel := strings.TrimSpace(r.URL.Query().Get("f"))
+	if rel == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing f"})
+		return
+	}
+	if s.videoLib == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "video library unavailable"})
+		return
+	}
+	absPath, err := s.videoLib.SafePath(rel)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid video path"})
+		return
+	}
+	if s.streamer == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "streamer unavailable"})
+		return
+	}
+	deviceID, _ := r.Context().Value(ctxKeyDeviceID).(string)
+	if !s.isInternalSelfTest(r) {
+		release, status, errMsg := s.devMgr.BeginStream(auth.ClientIP(r), r.UserAgent(), deviceID, "video_audio", rel, s.authMgr.IsAuthenticated(r))
+		if status != 0 {
+			writeJSON(w, status, map[string]string{"error": errMsg})
+			return
+		}
+		defer release()
+	}
+	if err := s.streamer.StreamVideoAudioMP3(w, r, absPath); err != nil {
+		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+			return
+		}
+		if errors.Is(err, media.ErrBusy) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+		s.log.Error("video audio mp3 error: %v", err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+	}
 }
 
 func (s *Server) handleLibraryStream(w http.ResponseWriter, r *http.Request) {
@@ -794,9 +1043,11 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		"require_key_on_lan":      cfg.RequireKeyOnLAN,
 		"require_device_approval": cfg.RequireDeviceApproval,
 		"lan_url_override":        cfg.LANURL,
+		"public_url_override":     cfg.PublicURL,
 		"github_repo":             cfg.GitHubRepo,
 		"has_previous":            s.updater.HasPrevious(),
 		"lan_url":                 lanURL,
+		"public_url":              resolvePublicBase(r, cfg),
 		"external_url_template":   extTemplate,
 	})
 }
@@ -1057,6 +1308,7 @@ func (s *Server) handleAdminSettingsGet(w http.ResponseWriter, r *http.Request) 
 		"require_key_on_lan":      cfg.RequireKeyOnLAN,
 		"require_device_approval": cfg.RequireDeviceApproval,
 		"lan_url":                 cfg.LANURL,
+		"public_url":              cfg.PublicURL,
 		"max_concurrent_streams":  cfg.MaxConcurrentStreams,
 		"github_repo":             cfg.GitHubRepo,
 		"auto_update_ytdlp":       cfg.AutoUpdateYtDlp,
@@ -1070,6 +1322,7 @@ func (s *Server) handleAdminSettingsSave(w http.ResponseWriter, r *http.Request)
 		RequireKeyOnLAN       *bool                 `json:"require_key_on_lan"`
 		RequireDeviceApproval *bool                 `json:"require_device_approval"`
 		LANURL                *string               `json:"lan_url"`
+		PublicURL             *string               `json:"public_url"`
 		MaxConcurrentStreams  *int                  `json:"max_concurrent_streams"`
 		GitHubRepo            *string               `json:"github_repo"`
 		AutoUpdateYtDlp       *bool                 `json:"auto_update_ytdlp"`
@@ -1087,6 +1340,15 @@ func (s *Server) handleAdminSettingsSave(w http.ResponseWriter, r *http.Request)
 		if trimmed != "" {
 			if _, err := security.ValidateScheme(trimmed); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "lan_url must start with http:// or https://"})
+				return
+			}
+		}
+	}
+	if body.PublicURL != nil {
+		trimmed := strings.TrimRight(strings.TrimSpace(*body.PublicURL), "/")
+		if trimmed != "" {
+			if _, err := security.ValidateScheme(trimmed); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "public_url must start with http:// or https://"})
 				return
 			}
 		}
@@ -1134,6 +1396,9 @@ func (s *Server) handleAdminSettingsSave(w http.ResponseWriter, r *http.Request)
 		}
 		if body.LANURL != nil {
 			cfg.LANURL = strings.TrimRight(strings.TrimSpace(*body.LANURL), "/")
+		}
+		if body.PublicURL != nil {
+			cfg.PublicURL = sanitizePublicBase(*body.PublicURL)
 		}
 		if body.MaxConcurrentStreams != nil {
 			cfg.MaxConcurrentStreams = config.ClampStreams(*body.MaxConcurrentStreams)
@@ -1185,6 +1450,7 @@ func (s *Server) handleAdminSettingsSave(w http.ResponseWriter, r *http.Request)
 		"require_key_on_lan":      cfg.RequireKeyOnLAN,
 		"require_device_approval": cfg.RequireDeviceApproval,
 		"lan_url":                 cfg.LANURL,
+		"public_url":              cfg.PublicURL,
 		"max_concurrent_streams":  cfg.MaxConcurrentStreams,
 		"github_repo":             cfg.GitHubRepo,
 		"auto_update_ytdlp":       cfg.AutoUpdateYtDlp,
@@ -1371,6 +1637,150 @@ func requestDetail(r *http.Request) string {
 		}
 	}
 	return ""
+}
+
+const streamTokenTTL = 2 * time.Hour
+
+func isStreamTokenPath(path string) bool {
+	switch path {
+	case "/stream.mp3", "/proxy.mp3", "/stream.mjpeg", "/library/stream", "/videos/audio.mp3":
+		return true
+	default:
+		return false
+	}
+}
+
+func streamTokenTarget(r *http.Request) (string, bool) {
+	q := r.URL.Query()
+	var target string
+	for _, k := range []string{"id", "f", "url"} {
+		v := strings.TrimSpace(q.Get(k))
+		if v == "" {
+			continue
+		}
+		if target != "" {
+			return "", false
+		}
+		target = v
+	}
+	if target == "" {
+		return "", false
+	}
+	return target, true
+}
+
+func computeStreamTokenMAC(secret, path, target string, exp int64) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("st-v1\n"))
+	mac.Write([]byte(path))
+	mac.Write([]byte("\n"))
+	mac.Write([]byte(target))
+	mac.Write([]byte("\n"))
+	mac.Write([]byte(strconv.FormatInt(exp, 10)))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func signStreamToken(secret, path, target string, ttl time.Duration) string {
+	if secret == "" || target == "" || !isStreamTokenPath(path) {
+		return ""
+	}
+	exp := time.Now().Add(ttl).Unix()
+	return strconv.FormatInt(exp, 10) + "." + computeStreamTokenMAC(secret, path, target, exp)
+}
+
+func verifyStreamToken(secret, path, target, token string) bool {
+	if secret == "" || target == "" || token == "" || !isStreamTokenPath(path) {
+		return false
+	}
+	expStr, sigHex, ok := strings.Cut(strings.TrimSpace(token), ".")
+	if !ok || expStr == "" || sigHex == "" {
+		return false
+	}
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || time.Now().Unix() > exp {
+		return false
+	}
+	expected := computeStreamTokenMAC(secret, path, target, exp)
+	if len(sigHex) != len(expected) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(strings.ToLower(sigHex)), []byte(expected)) == 1
+}
+
+func (s *Server) hasValidStreamToken(r *http.Request) bool {
+	if !isStreamTokenPath(r.URL.Path) {
+		return false
+	}
+	tok := r.URL.Query().Get("st")
+	if tok == "" {
+		return false
+	}
+	target, ok := streamTokenTarget(r)
+	if !ok {
+		return false
+	}
+	return verifyStreamToken(s.store.Get().SessionSecret, r.URL.Path, target, tok)
+}
+
+func sanitizePublicBase(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	p := u.Path
+	if idx := strings.Index(p, "/k/"); idx >= 0 {
+		p = p[:idx]
+	} else if strings.HasSuffix(p, "/k") {
+		p = p[:len(p)-2]
+	}
+	u.Path = strings.TrimRight(p, "/")
+	u.RawQuery = ""
+	u.Fragment = ""
+	return strings.TrimRight(u.String(), "/")
+}
+
+func resolvePublicBase(r *http.Request, cfg config.Settings) string {
+	if pub := sanitizePublicBase(cfg.PublicURL); pub != "" {
+		return pub
+	}
+	if auth.IsHTTPS(r) && strings.TrimSpace(r.Host) != "" {
+		return "https://" + r.Host
+	}
+	return ""
+}
+
+func (s *Server) buildHybridStreamURLs(r *http.Request, relPath, rawQuery, signTarget string) (primary, lanURL, publicURL string) {
+	cfg := s.store.Get()
+	scheme := "http"
+	if auth.IsHTTPS(r) {
+		scheme = "https"
+	}
+	host := r.Host
+	if host == "" {
+		host = fmt.Sprintf("localhost:%d", s.port)
+	}
+	prefix, _ := r.Context().Value(ctxKeyPrefix).(string)
+	primary = fmt.Sprintf("%s://%s%s%s?%s", scheme, host, prefix, relPath, rawQuery)
+
+	lanBase, _ := resolveBaseURLs(r, cfg, s.port)
+	lanPrefix := ""
+	if prefix != "" {
+		lanPrefix = prefix
+	} else if cfg.RequireKeyOnLAN && cfg.BridgeKey != "" {
+		lanPrefix = "/k/" + cfg.BridgeKey
+	}
+	lanURL = fmt.Sprintf("%s%s%s?%s", lanBase, lanPrefix, relPath, rawQuery)
+
+	if pubBase := resolvePublicBase(r, cfg); pubBase != "" {
+		if tok := signStreamToken(cfg.SessionSecret, relPath, signTarget, streamTokenTTL); tok != "" {
+			publicURL = fmt.Sprintf("%s%s?%s&st=%s", pubBase, relPath, rawQuery, tok)
+		}
+	}
+	return primary, lanURL, publicURL
 }
 
 func resolveBaseURLs(r *http.Request, cfg config.Settings, port int) (lanURL string, extBase string) {
